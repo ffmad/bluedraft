@@ -315,8 +315,9 @@ pub enum PartRole {
     Internal,
     Removable,
     Fastener,
-    #[serde(alias = "hardware", alias = "port")]
+    #[serde(alias = "hardware", alias = "port", alias = "control", alias = "actuator", alias = "mechanism")]
     PortHardware,
+    #[serde(alias = "display", alias = "screen")]
     Optics,
     #[serde(alias = "frame", alias = "structural")]
     Structure,

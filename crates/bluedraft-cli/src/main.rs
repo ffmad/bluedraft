@@ -125,7 +125,7 @@ enum Commands {
         out_profile: Option<PathBuf>,
         #[arg(long)]
         out_blueprint: Option<PathBuf>,
-        #[arg(long)]
+        #[arg(long, alias = "overlay")]
         out_overlay: Option<PathBuf>,
     },
     /// Domain-agnostic analysis of missing visual views & under-constrained design directions (zero hardcoded questions)
@@ -159,6 +159,9 @@ enum Commands {
         out_sculta: Option<PathBuf>,
         #[arg(long)]
         out_json: Option<PathBuf>,
+        /// Optional pure recursive contract summary report (`recursive_solve_report.json`)
+        #[arg(long, alias = "report")]
+        out_report: Option<PathBuf>,
         #[arg(long)]
         out_svg: Option<PathBuf>,
         /// Optional MCAD->ECAD mechanical contract output (`pcb_constraints.json`)
@@ -245,6 +248,8 @@ enum Commands {
         part: Option<String>,
         #[arg(long, alias = "out-overlay")]
         out: Option<PathBuf>,
+        #[arg(long, alias = "report")]
+        out_json: Option<PathBuf>,
         #[arg(long)]
         strict: bool,
     },
@@ -355,7 +360,7 @@ enum Commands {
     Pose {
         spec: PathBuf,
         glb: PathBuf,
-        #[arg(long)]
+        #[arg(long, alias = "pose")]
         mode: String,
         #[arg(long)]
         out: PathBuf,
@@ -583,6 +588,7 @@ fn main() -> Result<()> {
             spec,
             out_sculta,
             out_json,
+            out_report,
             out_svg,
             out_ecad,
             max_depth,
@@ -591,35 +597,55 @@ fn main() -> Result<()> {
         } => {
             if recursive {
                 let rec = solve_recursive_at_depth(&spec, max_depth)?;
+                let mut tree = solve_blueprint_tree_at_depth(&spec, max_depth)?;
+                tree.passed &= rec.all_passed;
                 if let Some(os) = out_sculta {
                     let root_solved = solve_blueprint(&load_spec(&spec)?)?;
                     if let Some(p) = os.parent() {
-                        std::fs::create_dir_all(p)?;
+                        if !p.as_os_str().is_empty() {
+                            std::fs::create_dir_all(p)?;
+                        }
                     }
                     std::fs::write(&os, emit_sculta_params(&root_solved))?;
                 }
-                if out_svg.is_some() || out_ecad.is_some() {
-                    let mut tree = solve_blueprint_tree_at_depth(&spec, max_depth)?;
-                    tree.passed &= rec.all_passed;
-                    if let Some(ov) = out_svg {
-                        if let Some(p) = ov.parent() {
+                if let Some(ov) = out_svg {
+                    if let Some(p) = ov.parent() {
+                        if !p.as_os_str().is_empty() {
                             std::fs::create_dir_all(p)?;
                         }
-                        std::fs::write(&ov, emit_blueprint_svg(&tree))?;
                     }
-                    if let Some(oe) = out_ecad {
-                        let ecad = emit_ecad_constraints(&tree, None)?;
-                        if let Some(p) = oe.parent() {
+                    std::fs::write(&ov, emit_blueprint_svg(&tree))?;
+                }
+                if let Some(oe) = out_ecad {
+                    let ecad = emit_ecad_constraints(&tree, None)?;
+                    if let Some(p) = oe.parent() {
+                        if !p.as_os_str().is_empty() {
                             std::fs::create_dir_all(p)?;
                         }
-                        std::fs::write(&oe, serde_json::to_string_pretty(&ecad)?)?;
                     }
+                    std::fs::write(&oe, serde_json::to_string_pretty(&ecad)?)?;
                 }
                 if let Some(oj) = out_json {
-                    if let Some(p) = oj.parent() {
-                        std::fs::create_dir_all(p)?;
+                    // Always emit the full merged SolvedBlueprint (parts, joints, sim, lighting) so
+                    // Companion Explode/Parts never break, attaching recursive_summary alongside it!
+                    let mut val = serde_json::to_value(&tree)?;
+                    if let Some(obj) = val.as_object_mut() {
+                        obj.insert("recursive_summary".to_string(), serde_json::to_value(&rec)?);
                     }
-                    std::fs::write(&oj, serde_json::to_string_pretty(&rec)?)?;
+                    if let Some(p) = oj.parent() {
+                        if !p.as_os_str().is_empty() {
+                            std::fs::create_dir_all(p)?;
+                        }
+                    }
+                    std::fs::write(&oj, serde_json::to_string_pretty(&val)?)?;
+                }
+                if let Some(or) = out_report {
+                    if let Some(p) = or.parent() {
+                        if !p.as_os_str().is_empty() {
+                            std::fs::create_dir_all(p)?;
+                        }
+                    }
+                    std::fs::write(&or, serde_json::to_string_pretty(&rec)?)?;
                 }
                 println!("{}", serde_json::to_string_pretty(&rec)?);
                 if strict && !rec.all_passed {
@@ -798,6 +824,7 @@ fn main() -> Result<()> {
             iou_min,
             part,
             out,
+            out_json,
             strict,
         } => {
             let v = OrthoView::parse(&view)?;
@@ -813,7 +840,16 @@ fn main() -> Result<()> {
                 part.as_deref(),
                 out.as_deref(),
             )?;
-            println!("{}", serde_json::to_string_pretty(&report)?);
+            let json_str = serde_json::to_string_pretty(&report)?;
+            if let Some(oj) = out_json {
+                if let Some(p) = oj.parent() {
+                    if !p.as_os_str().is_empty() {
+                        std::fs::create_dir_all(p)?;
+                    }
+                }
+                std::fs::write(&oj, &json_str)?;
+            }
+            println!("{json_str}");
             if strict && !report.passed {
                 std::process::exit(3);
             }
