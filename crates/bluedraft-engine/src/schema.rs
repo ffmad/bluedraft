@@ -38,6 +38,10 @@ pub struct BlueprintSpec {
     /// Optional declarative incremental build pipeline configuration (`[build]`) for `bluedraft build`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub build: Option<BuildPipelineSpec>,
+    /// Optional declarative look-dev & lighting configuration (`[lighting]`), passed verbatim into
+    /// `blueprint.json` so Companion, Studio, and offline HTML viewers render identically.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lighting: Option<LightingSpec>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1062,6 +1066,140 @@ pub struct BuildPipelineSpec {
     pub ecad_strict: Option<bool>,
 }
 
+/// Declarative, domain-agnostic scene lighting & look-dev specification (`[lighting]`).
+/// Any blueprint (architectural interior, furniture, vehicle, consumer product) can opt into
+/// sunlit editorial lighting, procedural sun gobos, FrontSide daylight portals, warm bounce GI,
+/// contact occlusion, subtle HDR bloom, and AgX/ACES/Neutral tone mapping.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LightingSpec {
+    /// Named lighting preset: `"studio"` | `"editorial_sunlit"` | `"overcast_daylight"` | `"gallery_dramatic"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset: Option<String>,
+    /// Tone mapping operator: `"agx"` | `"aces"` | `"neutral"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tone_mapping: Option<String>,
+    /// Renderer exposure multiplier (e.g. `1.06`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exposure: Option<f64>,
+    /// Primary directional / gobo-projected sun key light (`[lighting.sun]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sun: Option<LightingSunSpec>,
+    /// Sun-aligned procedural PMREM environment and indirect bounce fill (`[lighting.environment]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment: Option<LightingEnvironmentSpec>,
+    /// Optional desktop post-processing (`[lighting.post]`): transparent-safe contact AO & high-threshold bloom.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post: Option<LightingPostSpec>,
+    /// Optional FrontSide-only daylight opening portals (`[[lighting.portals]]`) in blueprint units.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub portals: Vec<LightingPortalSpec>,
+}
+
+impl LightingSpec {
+    pub fn is_empty(&self) -> bool {
+        self.preset.is_none()
+            && self.tone_mapping.is_none()
+            && self.exposure.is_none()
+            && self.sun.is_none()
+            && self.environment.is_none()
+            && self.post.is_none()
+            && self.portals.is_empty()
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LightingSunSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    /// Direction vector pointing FROM scene center TOWARD the sun (Y-up).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dir: Option<[f64; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intensity: Option<f64>,
+    /// Procedural sun gobo cookie: `"none"` | `"foliage_dapple"` | `"venetian_blinds"` | `"window_grid"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gobo: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gobo_scale: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gobo_contrast: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gobo_softness: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shadow_bias: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shadow_normal_bias: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shadow_radius: Option<f64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LightingEnvironmentSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sky_color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub horizon_color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub floor_color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intensity: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hemi_intensity: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bounce_intensity: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rim_color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rim_intensity: Option<f64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LightingPostSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contact_ao: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ao_radius: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ao_intensity: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bloom: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bloom_threshold: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bloom_strength: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bloom_radius: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LightingPortalSpec {
+    pub id: String,
+    /// Center position `[x, y, z]` in blueprint units.
+    pub pos: [f64; 3],
+    /// `[width, height]` in blueprint units.
+    pub size: [f64; 2],
+    /// Inward-facing normal vector (FrontSide rendered inward; invisible from behind).
+    #[serde(default = "default_portal_normal")]
+    pub normal: [f64; 3],
+    /// Visual style: `"daylight_sky"` | `"warm_courtyard"` | `"softbox"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub style: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub horizon_color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub foliage_tint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intensity: Option<f64>,
+}
+
+fn default_portal_normal() -> [f64; 3] {
+    [1.0, 0.0, 0.0]
+}
+
 /// Machine- and human-readable canonical schema cheat sheet for zero-retry blueprint authoring.
 pub fn schema_reference_json() -> serde_json::Value {
     serde_json::json!({
@@ -1081,7 +1219,11 @@ pub fn schema_reference_json() -> serde_json::Value {
             "motion_profile": ["ping_pong", "momentary", "continuous", "ratchet_step", "flyback"],
             "driven_mode": ["gear", "trigger_start", "trigger_reset", "step"],
             "sequence_easing": ["smooth", "linear", "snap", "spring", "pulse"],
-            "constraint_kind": ["inside", "clear", "embed", "sweep_clear", "grounded", "stable_com", "port_align"]
+            "constraint_kind": ["inside", "clear", "embed", "sweep_clear", "grounded", "stable_com", "port_align"],
+            "lighting_preset": ["studio", "editorial_sunlit", "overcast_daylight", "gallery_dramatic"],
+            "lighting_tone_mapping": ["agx", "aces", "neutral"],
+            "lighting_gobo": ["none", "foliage_dapple", "venetian_blinds", "window_grid"],
+            "lighting_portal_style": ["daylight_sky", "warm_courtyard", "softbox"]
         },
         "constraint_fields": {
             "inside": ["part", "container?", "margin?"],

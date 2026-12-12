@@ -143,6 +143,7 @@ fn make_box_spec() -> BlueprintSpec {
         contours: BTreeMap::new(),
         sim: None,
         build: None,
+        lighting: None,
     }
 }
 
@@ -1695,4 +1696,72 @@ mesh_patterns = ["*mainboard*", "*pcb*"]
         .any(|p| p.id == "pcb_board" && p.depth == 1));
 
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_declarative_lighting_roundtrip_and_backward_compat() {
+    let toml_with_lighting = r##"
+[meta]
+name = "sunlit_room"
+category = "architecture"
+units = "mm"
+
+[envelope]
+width = 4000
+height = 2400
+depth = 3200
+
+[[parts]]
+id = "floor"
+pos = [0, 16, 0]
+size = [4000, 32, 3200]
+role = "structure"
+
+[lighting]
+preset = "editorial_sunlit"
+tone_mapping = "agx"
+exposure = 1.08
+
+[lighting.sun]
+dir = [-0.88, 0.48, -0.14]
+color = "#ffd08a"
+intensity = 3.8
+gobo = "foliage_dapple"
+gobo_scale = 1.1
+
+[lighting.environment]
+sky_color = "#dceeff"
+horizon_color = "#fff1d8"
+floor_color = "#b87a42"
+intensity = 0.62
+bounce_intensity = 0.48
+
+[lighting.post]
+contact_ao = true
+bloom = true
+bloom_threshold = 1.05
+
+[[lighting.portals]]
+id = "west_window"
+pos = [-1980, 1200, 0]
+size = [2000, 1600]
+normal = [1, 0, 0]
+style = "warm_courtyard"
+intensity = 1.85
+"##;
+
+    let spec: BlueprintSpec = toml::from_str(toml_with_lighting).unwrap();
+    let solved = solve_blueprint(&spec).unwrap();
+    let json = serde_json::to_value(&solved).unwrap();
+    assert_eq!(json["lighting"]["preset"], "editorial_sunlit");
+    assert_eq!(json["lighting"]["tone_mapping"], "agx");
+    assert_eq!(json["lighting"]["sun"]["gobo"], "foliage_dapple");
+    assert_eq!(json["lighting"]["portals"][0]["id"], "west_window");
+    assert_eq!(json["lighting"]["portals"][0]["style"], "warm_courtyard");
+
+    // Backward-compatibility: blueprint without [lighting] omits field cleanly
+    let plain = make_box_spec();
+    let solved_plain = solve_blueprint(&plain).unwrap();
+    let plain_json = serde_json::to_value(&solved_plain).unwrap();
+    assert!(plain_json.get("lighting").is_none());
 }

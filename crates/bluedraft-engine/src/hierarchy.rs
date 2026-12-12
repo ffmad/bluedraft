@@ -287,6 +287,7 @@ pub fn spawn_child_blueprint(
         contours: BTreeMap::new(),
         sim: None,
         build: None,
+        lighting: None,
     };
 
     // Prepare updated parent spec pointing at child

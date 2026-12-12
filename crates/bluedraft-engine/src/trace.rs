@@ -658,6 +658,7 @@ pub fn starter_blueprint_from_profile(name: &str, profile: &ReferenceProfile) ->
         },
         sim: None,
         build: None,
+        lighting: None,
     }
 }
 

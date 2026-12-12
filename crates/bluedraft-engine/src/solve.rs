@@ -1,8 +1,9 @@
 use crate::expr::{eval_expr, extract_deps};
 use crate::mesh::Aabb;
 use crate::schema::{
-    BlueprintSpec, ConstraintSpec, ExprOrNum, JointDrivenLink, JointKind, MaterialClass,
-    MotionProfile, PartRole, Provenance, SequenceSpec, ShapeKind, SimSpec, Units, VarInput,
+    BlueprintSpec, ConstraintSpec, ExprOrNum, JointDrivenLink, JointKind, LightingSpec,
+    MaterialClass, MotionProfile, PartRole, Provenance, SequenceSpec, ShapeKind, SimSpec, Units,
+    VarInput,
 };
 use crate::standards::{default_density, lookup_standard};
 use anyhow::{anyhow, bail, Context, Result};
@@ -397,6 +398,8 @@ pub struct SolvedBlueprint {
     pub contours: BTreeMap<String, Vec<[f64; 2]>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sim: Option<SimSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lighting: Option<LightingSpec>,
     /// Deepest Russian-doll level actively expanded in this solved tree (`0` = exterior only, `1` = L1 modules, `2+` = deep teardown).
     #[serde(default)]
     pub active_max_depth: u32,
@@ -798,6 +801,7 @@ fn evaluate_once(
         solver_iterations,
         contours: spec.contours.clone(),
         sim: spec.sim.clone().filter(|s| !s.is_empty()),
+        lighting: spec.lighting.clone().filter(|l| !l.is_empty()),
         active_max_depth: 0,
         max_depth_applied: None,
     })
