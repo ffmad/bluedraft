@@ -1094,6 +1094,9 @@ pub struct LightingSpec {
     /// Optional FrontSide-only daylight opening portals (`[[lighting.portals]]`) in blueprint units.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub portals: Vec<LightingPortalSpec>,
+    /// Optional 3D architectural blueprint drafting lines (`[lighting.drafting_lines]`) for cutaway scenes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drafting_lines: Option<LightingDraftingSpec>,
 }
 
 impl LightingSpec {
@@ -1105,7 +1108,26 @@ impl LightingSpec {
             && self.environment.is_none()
             && self.post.is_none()
             && self.portals.is_empty()
+            && self.drafting_lines.is_none()
     }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LightingDraftingSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opacity: Option<f64>,
+    /// Optional architectural door swing `[hinge_x, hinge_z, radius]` in blueprint units.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub door_swing: Option<[f64; 3]>,
+    /// Optional front-right floorplan chamfer `[dx, dz]` in blueprint units.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chamfer_corner: Option<[f64; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wall_extensions: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1193,6 +1215,9 @@ pub struct LightingPortalSpec {
     pub horizon_color: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub foliage_tint: Option<String>,
+    /// Optional URL/path to a high-res backdrop image (WebP/PNG/JPG) rendered inside the opening.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub map: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub intensity: Option<f64>,
 }
