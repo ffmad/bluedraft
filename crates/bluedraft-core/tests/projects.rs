@@ -259,3 +259,51 @@ range=[0,2]
     assert!(svg.contains(&format!("MASS: {:.1} g", balance.total_mass_g)));
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn engine_requirements_are_checked_before_source_parsing_and_survive_edits() {
+    let mut legacy = sample();
+    legacy.engine = "0.10.0".into();
+    assert_eq!(legacy.required_engine().unwrap().to_string(), "0.10.0");
+    assert!(serde_json::to_value(&legacy)
+        .unwrap()
+        .get("minEngine")
+        .is_none());
+    let dir = scratch();
+    let mut null_min = serde_json::to_value(&legacy).unwrap();
+    null_min["minEngine"] = serde_json::Value::Null;
+    assert!(serde_json::from_value::<Project>(null_min).is_err());
+    let path = dir.join("compat.bdproject");
+    let mut next = legacy.clone();
+    next.engine = "1.0.0".into();
+    let mut invalid = next.clone();
+    invalid.files.clear();
+    fs::write(&path, serde_json::to_vec(&invalid).unwrap()).unwrap();
+    let err = Project::read(&path).unwrap_err().to_string();
+    assert!(err.contains("requires BlueDraft >= 1.0.0"), "{err}");
+    let next = next.with_min_engine(Some("0.10.1".into())).unwrap();
+    assert_eq!(legacy.revision, next.revision);
+    fs::write(&path, serde_json::to_vec(&next).unwrap()).unwrap();
+    let package = Project::read(&path).unwrap();
+    let edited = package
+        .edit(&package.root, &format!("{ROOM}\n# revised"))
+        .unwrap();
+    assert_eq!(edited.engine, env!("CARGO_PKG_VERSION"));
+    assert_eq!(edited.min_engine, next.min_engine);
+    assert_ne!(edited.revision, next.revision);
+    assert!(legacy
+        .clone()
+        .with_min_engine(Some("0.11.0".into()))
+        .is_err());
+    for bad in [
+        "",
+        "not-versioned",
+        "01.0.0",
+        "0.10.0-rc",
+        "0.10.4294967296",
+    ] {
+        legacy.engine = bad.into();
+        assert!(legacy.required_engine().is_err());
+    }
+    fs::remove_dir_all(dir).unwrap();
+}

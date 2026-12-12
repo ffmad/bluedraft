@@ -48,6 +48,16 @@ bluedraft project inspect design.bdproject
 
 Pack collects child blueprints, declared dependencies, matching Sculta files, local envelope reference images, bake configuration and decal maps. Use a root-level `bake_config.json` with project-relative decal paths. Include additional files such as material maps or notes with repeated `--include relative/path` flags. Keep external tools and credentials outside the project. Inspect the file list before sharing.
 
+### Engine compatibility
+
+`engine` records the release that produced the source. Optional `minEngine` specifies the oldest compatible solver. Both take stable `major.minor.patch` versions. If the minimum is absent, a reader uses the producer’s major and minor with patch zero. For example, `0.10.1` implies `0.10.0`. A newer producer can target an older release explicitly.
+
+```sh
+bluedraft project pack path/to/root.bp.toml --min-engine 0.10.1 --out design.bdproject
+```
+
+Set a minimum only when needed. The CLI and MCP check it before decoding files or parsing source, and keep it across edits. A minimum higher than the producer is invalid. CLI 0.10.0 predates the optional field and rejects archives containing it, so omit the field for direct exchange with that release. No migration is required for existing v1 projects.
+
 The [v1 envelope](schemas/bdproject-v1.schema.json) is UTF-8 JSON. Each file entry has a path, SHA-256 checksum and base64 data. The revision hashes the root path and the sorted path/checksum pairs. Changing engine version alone does not change a source revision. Build hashes describe actual output bytes and can differ between platforms.
 
 The reader limits an archive to 512 files, 32 MiB decoded and 48 MiB serialized, with 24 blueprint levels and a 4,096-entry expansion budget. Use portable relative paths. Duplicate names, case collisions, directory/file collisions, missing dependencies and recursive cycles are rejected. Packing rejects symlinks.

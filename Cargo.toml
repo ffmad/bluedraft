@@ -11,18 +11,18 @@ members = [
 ]
 
 [workspace.package]
-version = "0.10.0"
+version = "0.10.1"
 edition = "2021"
 license-file = "LICENSE"
 readme = "README.md"
 repository = "https://github.com/ffmad/bluedraft"
 
 [workspace.dependencies]
-bluedraft-engine = { path = "crates/bluedraft-engine", version = "0.10.0" }
-bluedraft-project = { path = "crates/bluedraft-project", version = "0.10.0" }
-bluedraft-pipeline = { path = "crates/bluedraft-pipeline", version = "0.10.0" }
-bluedraft-toolchain = { path = "crates/bluedraft-toolchain", version = "0.10.0" }
-bluedraft-core = { path = "crates/bluedraft-core", version = "0.10.0" }
+bluedraft-engine = { path = "crates/bluedraft-engine", version = "0.10.1" }
+bluedraft-project = { path = "crates/bluedraft-project", version = "0.10.1" }
+bluedraft-pipeline = { path = "crates/bluedraft-pipeline", version = "0.10.1" }
+bluedraft-toolchain = { path = "crates/bluedraft-toolchain", version = "0.10.1" }
+bluedraft-core = { path = "crates/bluedraft-core", version = "0.10.1" }
 anyhow = "1"
 base64 = "0.22"
 clap = { version = "4", features = ["derive"] }
@@ -32,6 +32,7 @@ gltf-json = "1.4"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+semver = "1"
 toml = "1"
 
 [profile.release]

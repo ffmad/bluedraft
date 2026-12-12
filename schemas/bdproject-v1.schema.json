@@ -8,7 +8,8 @@
   "properties": {
     "format": { "const": "bluedraft.project" },
     "version": { "const": 1 },
-    "engine": { "type": "string" },
+    "engine": { "$ref": "#/$defs/engine", "description": "Producer release" },
+    "minEngine": { "$ref": "#/$defs/engine", "description": "Minimum compatible solver release" },
     "root": { "$ref": "#/$defs/path" },
     "revision": { "$ref": "#/$defs/hash" },
     "files": {
@@ -28,6 +29,7 @@
     }
   },
   "$defs": {
+    "engine": { "type": "string", "maxLength": 32, "pattern": "^(0|[1-9][0-9]*)[.](0|[1-9][0-9]*)[.](0|[1-9][0-9]*)$" },
     "path": { "type": "string", "minLength": 1, "maxLength": 240, "pattern": "^([a-zA-Z0-9_ -][a-zA-Z0-9_. -]*[a-zA-Z0-9_-]|[a-zA-Z0-9_-])(/([a-zA-Z0-9_ -][a-zA-Z0-9_. -]*[a-zA-Z0-9_-]|[a-zA-Z0-9_-]))*$" },
     "hash": { "type": "string", "pattern": "^[a-f0-9]{64}$" }
   }

@@ -50,6 +50,9 @@ enum ProjectCommand {
         out: PathBuf,
         #[arg(long)]
         include: Vec<String>,
+        /// Earliest compatible stable solver, e.g. 0.10.1. Omit for legacy v1 readers.
+        #[arg(long)]
+        min_engine: Option<String>,
     },
     /// Verify every digest and the complete blueprint dependency graph.
     Inspect { project: PathBuf },
@@ -412,8 +415,13 @@ fn main() -> Result<()> {
         Commands::Project { action } => {
             use bluedraft_core::project::Project;
             let result = match action {
-                ProjectCommand::Pack { spec, out, include } => {
-                    let p = Project::pack(&spec, &include)?;
+                ProjectCommand::Pack {
+                    spec,
+                    out,
+                    include,
+                    min_engine,
+                } => {
+                    let p = Project::pack(&spec, &include)?.with_min_engine(min_engine)?;
                     p.save(&out)?;
                     p.inspect()
                 }

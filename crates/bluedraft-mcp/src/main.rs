@@ -83,6 +83,7 @@ fn tool_definitions() -> Value {
                 "action":{"type":"string","enum":["pack","inspect","unpack","edit","preview"]},
                 "input":{"type":"string"},"out":{"type":"string"},
                 "include":{"type":"array","items":{"type":"string"}},
+                "min_engine":{"type":"string","description":"Optional minimum stable solver version for pack"},
                 "file":{"type":"string","description":"Project-relative blueprint to edit"},
                 "source":{"type":"string","description":"Replacement TOML text"}
               }
@@ -350,7 +351,11 @@ fn handle_tool_call(session: &mut Session, name: &str, args: &Value) -> Value {
                         Some(x) => serde_json::from_value(x.clone())?,
                         None => vec![],
                     };
-                    Project::pack(input, &files)?
+                    let minimum = args
+                        .get("min_engine")
+                        .map(|_| arg("min_engine").map(str::to_owned))
+                        .transpose()?;
+                    Project::pack(input, &files)?.with_min_engine(minimum)?
                 } else {
                     Project::read(input)?
                 };

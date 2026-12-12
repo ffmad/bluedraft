@@ -5,6 +5,7 @@ use anyhow::{bail, ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use bluedraft_engine::{hierarchy, BlueprintSpec};
 pub use digest::sha256_hex;
+use semver::Version;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -33,10 +34,25 @@ pub struct Entry {
 pub struct Project {
     pub format: String,
     pub version: u32,
+    /// Producer version. The optional minimum describes the solver needed to open the source.
     pub engine: String,
+    #[serde(
+        rename = "minEngine",
+        default,
+        deserialize_with = "minimum_if_present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub min_engine: Option<String>,
     pub root: String,
     pub revision: String,
     pub files: Vec<Entry>,
+}
+
+// Omission is the legacy v1 envelope. Explicit null is not a version.
+fn minimum_if_present<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<String>, D::Error> {
+    String::deserialize(d).map(Some)
 }
 
 fn safe(path: &str) -> Result<()> {
@@ -184,7 +200,45 @@ fn digest(root: &str, files: &[Entry]) -> String {
     sha256_hex(index.as_bytes())
 }
 
+// Portable engine versions are stable major.minor.patch triples. The JS
+// runtime enforces the same bounds without losing integer precision.
+fn engine_version(raw: &str, field: &str) -> Result<Version> {
+    let v = Version::parse(raw)
+        .with_context(|| format!("invalid project {field}, expected major.minor.patch"))?;
+    ensure!(
+        v.pre.is_empty()
+            && v.build.is_empty()
+            && v.major.max(v.minor).max(v.patch) <= u32::MAX.into(),
+        "invalid project {field}, expected a stable major.minor.patch version"
+    );
+    Ok(v)
+}
+
 impl Project {
+    /// Early check, before parsing any blueprint. Older v1 files have only
+    /// the producer version and conservatively require that release line.
+    pub fn required_engine(&self) -> Result<Version> {
+        let producer = engine_version(&self.engine, "engine")?;
+        let required = match self.min_engine.as_deref() {
+            Some(s) => engine_version(s, "minEngine")?,
+            None => Version::new(producer.major, producer.minor, 0),
+        };
+        ensure!(
+            required <= producer,
+            "project minEngine {required} exceeds producer {producer}"
+        );
+        let running = Version::parse(env!("CARGO_PKG_VERSION"))?;
+        ensure!(required <= running,
+            "project requires BlueDraft >= {required} (installed {running}, producer {producer}). Upgrade BlueDraft before opening it.");
+        Ok(required)
+    }
+
+    pub fn with_min_engine(mut self, minimum: Option<String>) -> Result<Self> {
+        self.min_engine = minimum;
+        self.required_engine()?;
+        Ok(self)
+    }
+
     pub fn new(root: String, input: Files) -> Result<Self> {
         ensure!(
             input.len() <= COUNT && input.values().map(Vec::len).sum::<usize>() <= LIMIT,
@@ -203,6 +257,7 @@ impl Project {
             format: FORMAT.into(),
             version: 1,
             engine: env!("CARGO_PKG_VERSION").into(),
+            min_engine: None,
             revision: digest(&root, &files),
             root,
             files,
@@ -214,6 +269,7 @@ impl Project {
             self.format == FORMAT && self.version == 1,
             "unsupported project format or version"
         );
+        self.required_engine()?;
         ensure!(
             self.files.len() <= COUNT && self.files.windows(2).all(|w| w[0].path < w[1].path),
             "duplicate or unsorted paths, or too many files"
@@ -249,12 +305,13 @@ impl Project {
     }
 
     pub fn inspect(&self) -> Value {
-        json!({"format":self.format, "version":self.version,"engine":self.engine,
+        json!({"format":self.format, "version":self.version,"engine":self.engine, "minEngine":self.min_engine,
           "root":self.root, "revision":self.revision, "files":self.files.iter().map(|f|
               json!({"path":f.path, "sha256":f.sha256})).collect::<Vec<_>>()})
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
+        self.required_engine()?;
         let mut out = fs::File::create_new(path)?;
         out.write_all(&serde_json::to_vec(self)?)?;
         Ok(())
@@ -394,8 +451,11 @@ impl Project {
             path.ends_with(".bp.toml") && files.contains_key(path),
             "unknown blueprint"
         );
+        if files[path] == source.as_bytes() {
+            return Ok(self.clone());
+        }
         files.insert(path.into(), source.as_bytes().to_vec());
-        Self::new(self.root.clone(), files)
+        Self::new(self.root.clone(), files)?.with_min_engine(self.min_engine.clone())
     }
 
     /// A standalone, data-only solved preview. No user hooks, external file
