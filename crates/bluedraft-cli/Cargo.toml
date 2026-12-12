@@ -1,0 +1,19 @@
+[package]
+name = "bluedraft-cli"
+description = "Command-line tools for solving, building and checking BlueDraft projects"
+version.workspace = true
+readme.workspace = true
+edition.workspace = true
+license-file.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "bluedraft"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+bluedraft-core.workspace = true
+clap.workspace = true
+serde_json.workspace = true
+toml.workspace = true

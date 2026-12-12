@@ -1,0 +1,30 @@
+[meta]
+name="desk"
+units="cm"
+
+[envelope]
+width=150
+height=94
+depth=70
+
+[[parts]]
+id="surface"
+pos=[0, 72.5, 0]
+size=[150, 5, 70]
+
+[[parts]]
+id="left"
+pos=[-70, 35, 0]
+size=[5, 70, 60]
+
+[[parts]]
+id="right"
+pos=[70, 35, 0]
+size=[5, 70, 60]
+
+[[parts]]
+id="appliance"
+pos=[0, 84.5, 0]
+size=[24, 19, 20]
+detail_level="expanded"
+sub_blueprint="appliance.bp.toml"

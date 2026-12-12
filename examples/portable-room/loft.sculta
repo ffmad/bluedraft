@@ -1,0 +1,8 @@
+units("mm")
+# The room dimensions are expressed in metres in the envelope.
+floor = box(5000,4000,100,at=(0,0,50)) | mat("floor",color=(0.20,0.24,0.27),roughness=0.8)
+north = box(5000,100,2900,at=(0,1950,1550))
+  | cut(box(2600,220,1500,at=(80,1950,1950)))
+  | mat("plaster",color=(0.83,0.81,0.73),roughness=0.9)
+west = box(100,3900,2900,at=(-2450,-50,1550))
+  | mat("wall",color=(0.48,0.61,0.62),roughness=0.8)

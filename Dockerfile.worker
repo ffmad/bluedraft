@@ -1,0 +1,5 @@
+FROM scratch
+COPY bluedraft sculta /usr/local/bin/
+ENV PATH=/usr/local/bin
+WORKDIR /job
+ENTRYPOINT ["/usr/local/bin/bluedraft"]

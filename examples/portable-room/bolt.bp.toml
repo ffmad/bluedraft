@@ -1,0 +1,21 @@
+[meta]
+name="bolt"
+units="mm"
+
+[envelope]
+width=8
+height=20
+depth=8
+
+[vars]
+W=3.0
+
+[[parts]]
+id="stem"
+pos=[0, 8, 0]
+size=["W", 16, "W"]
+
+[[parts]]
+id="head"
+pos=[0, 18, 0]
+size=[7, 4, 7]

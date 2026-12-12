@@ -1,0 +1,10 @@
+[package]
+name = "bluedraft-toolchain"
+description = "Local tool discovery for BlueDraft build and export operations"
+version.workspace = true
+readme.workspace = true
+edition.workspace = true
+license-file.workspace = true
+repository.workspace = true
+
+[dependencies]

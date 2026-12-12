@@ -1,0 +1,7 @@
+units("mm")
+_diameter = 3.0 # @bluedraft W
+stem = cyl(_diameter/2,16,segs=32,at=(0,0,8))
+  | mat("steel",color=(0.40,0.46,0.50),metallic=0.7,roughness=0.29)
+head = cyl(3.5,4,segs=32,at=(0,0,18))
+  | cut(cyl(1.5,3,segs=6,at=(0,0,20)))
+  | mat("steel",color=(0.44,0.50,0.56),metallic=0.7,roughness=0.3)

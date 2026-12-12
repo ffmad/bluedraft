@@ -1,0 +1,37 @@
+[meta]
+name="appliance"
+units="mm"
+
+[envelope]
+width=240
+height=190
+depth=200
+
+[[parts]]
+id="base"
+pos=[0, 8, 0]
+size=[240, 16, 200]
+
+[[parts]]
+id="shell"
+pos=[0, 93, -3]
+size=[234, 154, 194]
+
+[[parts]]
+id="panel"
+pos=[0, 93, 97]
+size=[234, 154, 6]
+
+[[parts]]
+id="mount_l"
+pos=[-108, 157, 90]
+size=[8, 20, 8]
+detail_level="expanded"
+sub_blueprint="bolt.bp.toml"
+
+[[parts]]
+id="mount_r"
+pos=[108, 157, 90]
+size=[8, 20, 8]
+detail_level="expanded"
+sub_blueprint="bolt.bp.toml"

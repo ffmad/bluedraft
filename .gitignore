@@ -1,0 +1,13 @@
+/target/
+node_modules/
+__pycache__/
+*.py[cod]
+.DS_Store
+.env*
+.cache/
+.bluedraft_cache.json
+/examples/portable-room/layout/
+/examples/portable-room/detailed/
+/examples/portable-room/work/
+/examples/portable-room/wider/
+/examples/portable-room/wider.bdproject

@@ -1,0 +1,7 @@
+units("mm")
+# The furniture specification uses cm. Sculta authors here in mm.
+surface = box(1500,700,50) | bevel(vertical,32,segs=6) | bevel(top_rim,5,segs=3)
+  | move(0,0,725) | mat("oak",color=(0.64,0.37,0.15),roughness=0.54)
+def frame(x) = (box(50,600,700) | cut(box(70,514,606)) | move(x,0,350))
+left = frame(-700) | mat("frame",color=(0.07,0.13,0.15),metallic=0.6,roughness=0.5)
+right = frame(700) | mat("frame",color=(0.07,0.13,0.15),metallic=0.6,roughness=0.5)

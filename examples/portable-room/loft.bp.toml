@@ -1,0 +1,37 @@
+[meta]
+name="loft"
+units="m"
+
+[envelope]
+width=5
+height=3
+depth=4
+
+[[parts]]
+id="floor"
+pos=[0, 0.05, 0]
+size=[5, 0.1, 4]
+
+[[parts]]
+id="north"
+pos=[0, 1.55, -1.95]
+size=[5, 2.9, 0.1]
+
+[[parts]]
+id="west"
+pos=[-2.45, 1.55, 0.05]
+size=[0.1, 2.9, 3.9]
+
+[[parts]]
+id="deskA"
+pos=[-1, 0.57, -0.7]
+size=[1.5, 0.94, 0.7]
+detail_level="expanded"
+sub_blueprint="desk.bp.toml"
+
+[[parts]]
+id="deskB"
+pos=[1, 0.57, -0.7]
+size=[1.5, 0.94, 0.7]
+detail_level="expanded"
+sub_blueprint="desk.bp.toml"
