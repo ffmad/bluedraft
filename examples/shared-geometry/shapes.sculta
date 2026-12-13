@@ -1,0 +1,2 @@
+# Dimensions are supplied by the calling blueprint in millimetres.
+def panel(w,d,h) = (box(w,d,h) | bevel(vertical,2,segs=3))

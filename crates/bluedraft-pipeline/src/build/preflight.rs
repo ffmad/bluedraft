@@ -1,0 +1,730 @@
+//! Resolve the same inputs for the read-only check and the real build.
+//! No tool execution, generated files or cache lookups here.
+use super::{resolve_root_sculta, resolve_script, BuildOptions};
+use anyhow::{bail, Context, Result};
+use bluedraft_engine::{
+    dfm::DfmProcess,
+    hierarchy::{load_spec_file, solve_recursive_at_depth, RecursiveSolveReport},
+    schema::{BlueprintSpec, DetailLevel},
+    solve::solve_blueprint,
+};
+use bluedraft_project::recipe;
+use bluedraft_toolchain::{find_in_path, resolve_baker, resolve_ecad_runner};
+use serde::Serialize;
+use std::{
+    collections::BTreeSet,
+    fs,
+    path::{Path, PathBuf},
+};
+
+#[derive(Debug, Serialize)]
+pub struct Diagnostic {
+    pub severity: &'static str,
+    pub code: &'static str,
+    pub path: PathBuf,
+    pub line: Option<usize>,
+    pub message: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct GeometryInput {
+    pub blueprint: PathBuf,
+    pub kind: &'static str,
+    pub source: PathBuf,
+    pub libraries: Vec<String>,
+    pub bindings: BTreeSet<String>,
+    pub imports: BTreeSet<PathBuf>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PreflightReport {
+    pub passed: bool,
+    pub native_only: bool,
+    pub geometry: Vec<GeometryInput>,
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+impl PreflightReport {
+    fn new(native_only: bool) -> Self {
+        Self {
+            passed: true,
+            native_only,
+            geometry: vec![],
+            diagnostics: vec![],
+        }
+    }
+
+    fn issue(
+        &mut self,
+        error: bool,
+        code: &'static str,
+        path: &Path,
+        line: Option<usize>,
+        message: impl Into<String>,
+    ) {
+        self.passed &= !error;
+        self.diagnostics.push(Diagnostic {
+            severity: if error { "error" } else { "warning" },
+            code,
+            path: path.into(),
+            line,
+            message: message.into(),
+        });
+    }
+
+    fn error(&mut self, code: &'static str, path: &Path, message: impl Into<String>) {
+        self.issue(true, code, path, None, message);
+    }
+
+    fn hook(&mut self, path: &Path, stage: &str) {
+        if !path.is_file() {
+            self.error("missing_hook", path, format!("Missing {stage} dependency"));
+        } else {
+            self.issue(
+                self.native_only,
+                "external_script",
+                path,
+                None,
+                format!("{stage} uses an external hook. Review it before running a trusted build."),
+            );
+        }
+    }
+
+    pub fn summary(&self) -> String {
+        let mut lines = vec![format!(
+            "BlueDraft preflight {} ({} geometry inputs)",
+            if self.passed { "PASS" } else { "BLOCKED" },
+            self.geometry.len()
+        )];
+        for d in &self.diagnostics {
+            let suffix = d.line.map(|n| format!(":{n}")).unwrap_or_default();
+            lines.push(format!(
+                "  [{}] {} {}{}  {}",
+                d.severity,
+                d.code,
+                d.path.display(),
+                suffix,
+                d.message
+            ));
+        }
+        lines.join("\n")
+    }
+}
+
+/// A read-only static check. Diagnostics are returned even when the root cannot parse.
+pub fn preflight(spec_path: &Path, opts: &BuildOptions) -> PreflightReport {
+    let mut report = PreflightReport::new(opts.native_only);
+    if let Err(e) = Inputs::resolve(spec_path, opts, &mut report) {
+        report.error("invalid_blueprint", spec_path, format!("{e:#}"));
+    } else if report.passed && !opts.strict {
+        // The strict path already verified the complete solve and its contracts.
+        if let Err(e) = solve_recursive_at_depth(spec_path, opts.max_depth) {
+            report.error("solve_failed", spec_path, format!("{e:#}"));
+        }
+    }
+    report
+}
+
+pub(super) struct Recipe {
+    pub key: String,
+    pub path: PathBuf,
+    pub output: PathBuf,
+    pub source: String,
+    pub generated: bool,
+    pub base: PathBuf,
+    pub imports: BTreeSet<PathBuf>,
+}
+
+#[derive(Default)]
+pub(super) struct Inputs {
+    pub contracts: Option<RecursiveSolveReport>,
+    pub root_glb: PathBuf,
+    pub child_specs: BTreeSet<PathBuf>,
+    pub child_glbs: BTreeSet<PathBuf>,
+    pub recipes: Vec<Recipe>,
+    pub decals: Option<PathBuf>,
+    pub bake_config: PathBuf,
+    pub baker: Option<PathBuf>,
+    pub post_bake: Option<PathBuf>,
+    pub ecad_parts: Vec<(String, PathBuf)>,
+    pub runner: Option<PathBuf>,
+    pub depth_tag: String,
+    pub out_stem: String,
+    visits: usize,
+}
+
+fn stem(path: &Path) -> &str {
+    let s = path.file_stem().and_then(|s| s.to_str()).unwrap_or("asset");
+    s.strip_suffix(".bp").unwrap_or(s)
+}
+
+impl Inputs {
+    pub fn checked(path: &Path, opts: &BuildOptions) -> Result<(Self, BlueprintSpec)> {
+        let mut report = PreflightReport::new(opts.native_only);
+        let resolved = Self::resolve(path, opts, &mut report)?;
+        if !report.passed {
+            bail!("{}", report.summary());
+        }
+        Ok(resolved)
+    }
+
+    fn resolve(
+        path: &Path,
+        opts: &BuildOptions,
+        report: &mut PreflightReport,
+    ) -> Result<(Self, BlueprintSpec)> {
+        let path = path.canonicalize()?;
+        let dir = path.parent().context("expected a blueprint file")?;
+        let spec = load_spec_file(&path)?;
+        let cfg = spec.build.clone().unwrap_or_default();
+        let name = cfg.output_stem.as_deref().unwrap_or_else(|| stem(&path));
+        let depth_tag = opts.max_depth.map(|v| format!("_L{v}")).unwrap_or_default();
+        let out_stem = format!("{name}{depth_tag}");
+        let root = resolve_root_sculta(dir, name, &cfg);
+        let root_glb = root
+            .as_ref()
+            .map(|p| p.with_extension("glb"))
+            .unwrap_or_else(|| dir.join(format!("{name}_root.glb")));
+        let raw = dir.join(format!("{out_stem}_raw.glb"));
+        let assembled = root.is_none() && !root_glb.is_file() && raw.is_file();
+        let mut plan = Self {
+            root_glb,
+            depth_tag,
+            out_stem,
+            ..Default::default()
+        };
+        let source = root.unwrap_or_else(|| {
+            if assembled {
+                raw
+            } else {
+                plan.root_glb.clone()
+            }
+        });
+        if assembled {
+            report.issue(
+                false,
+                "preassembled",
+                &source,
+                None,
+                "Using supplied raw assembly. Child meshes will not be rebuilt.",
+            );
+        }
+        plan.visit(
+            &path,
+            &spec,
+            "root",
+            Some(source),
+            opts.max_depth,
+            &mut Vec::new(),
+            assembled,
+            report,
+        );
+        if !plan.recipes.is_empty() && find_in_path("sculta").is_none() {
+            report.issue(
+                opts.native_only,
+                "missing_tool",
+                &path,
+                None,
+                "Install sculta on PATH for a fresh geometry build.",
+            );
+        }
+
+        if !opts.skip_dfm && opts.dfm_process.is_none() {
+            if let Some(proc) = &cfg.dfm_process {
+                if let Err(e) = DfmProcess::parse(proc) {
+                    report.error("unsupported_operation", &path, e.to_string());
+                }
+            }
+        }
+        plan.ecad_parts = spec
+            .parts
+            .iter()
+            .filter(|p| opts.max_depth != Some(0) && p.detail_level != DetailLevel::Proxy)
+            .filter_map(|p| {
+                p.ecad_source
+                    .as_ref()
+                    .map(|src| (p.id.clone(), dir.join(src)))
+            })
+            .collect();
+        if !plan.ecad_parts.is_empty() {
+            for (_, src) in &plan.ecad_parts {
+                if !src.is_file() {
+                    report.error("missing_ecad", src, "Missing circuit source");
+                }
+            }
+            plan.runner = resolve_ecad_runner(dir, cfg.ecad_runner.as_deref());
+            if let Some(r) = &plan.runner {
+                report.hook(r, "ECAD source processing");
+            } else {
+                report.error("missing_tool", &path, "ECAD sources require bluedraft-ecad");
+            }
+        }
+        // The decal stage runs independently, including with --skip-bake.
+        plan.decals = resolve_script(
+            dir,
+            cfg.decal_script.as_deref(),
+            &["make_*_decals.py", "make_decals.py"],
+        );
+        if let Some(ds) = &plan.decals {
+            report.hook(ds, "Decals");
+        }
+        plan.bake_config = dir.join(cfg.bake_config.as_deref().unwrap_or("bake_config.json"));
+        if !opts.skip_bake && (cfg.bake_config.is_some() || plan.bake_config.exists()) {
+            if !plan.bake_config.is_file() {
+                report.error(
+                    "missing_config",
+                    &plan.bake_config,
+                    "Missing bake configuration",
+                );
+            }
+            plan.baker = resolve_baker(dir, cfg.baker_script.as_deref());
+            match &plan.baker {
+                None => report.error(
+                    "missing_tool",
+                    &plan.bake_config,
+                    "Set BLUEDRAFT_BAKER or install bluedraft-baker on PATH.",
+                ),
+                Some(p) if !native_baker(dir, p, cfg.baker_script.is_some()) => {
+                    report.hook(p, "Baker override")
+                }
+                _ => {}
+            }
+            plan.post_bake = resolve_script(
+                dir,
+                cfg.post_bake_script.as_deref(),
+                &["apply_*_optics.py", "post_bake.py"],
+            );
+            if let Some(pb) = &plan.post_bake {
+                report.hook(pb, "Post-bake");
+            }
+        }
+        for job in &plan.recipes {
+            if job.imports.contains(&job.output)
+                || job
+                    .imports
+                    .contains(&dir.join(format!("{}_raw.glb", plan.out_stem)))
+            {
+                report.error(
+                    "output_collision",
+                    &job.path,
+                    "A supplied mesh would be overwritten. Give the source mesh its own filename.",
+                );
+            }
+        }
+        if report.passed && opts.strict {
+            match solve_recursive_at_depth(&path, opts.max_depth) {
+                Err(e) => report.error("solve_failed", &path, format!("{e:#}")),
+                Ok(rec) if !rec.all_passed => report.error(
+                    "constraint_failed",
+                    &path,
+                    format!("Strict solve failed ({} root constraint failures). Check bluedraft solve --recursive. {:?}",rec.root_fail_count,rec.contract_errors),
+                ),
+                Ok(rec) => plan.contracts=Some(rec),
+            }
+        }
+        Ok((plan, spec))
+    }
+
+    // A repeated instance may have a different sub_glb or remaining depth.
+    // Walk every active slot, but compile each unique output only once.
+    #[allow(clippy::too_many_arguments)]
+    fn visit(
+        &mut self,
+        path: &Path,
+        spec: &BlueprintSpec,
+        id: &str,
+        source: Option<PathBuf>,
+        depth: Option<u32>,
+        stack: &mut Vec<PathBuf>,
+        assembled: bool,
+        report: &mut PreflightReport,
+    ) {
+        self.visits += 1;
+        if self.visits > 4096 || stack.len() > 64 || stack.iter().any(|p| p == path) {
+            report.error(
+                "recursive_assembly",
+                path,
+                "Cycle or expansion limit reached",
+            );
+            return;
+        }
+        let dir = path.parent().unwrap();
+        if let Some(cfg) = &spec.build {
+            for key in cfg.unsupported.keys() {
+                report.issue(
+                    report.native_only,
+                    "unsupported_operation",
+                    path,
+                    None,
+                    format!("Unknown [build].{key}. Check bluedraft schema."),
+                );
+            }
+        }
+        if let Some(source) = source {
+            if !report
+                .geometry
+                .iter()
+                .any(|g| g.blueprint == path && g.source == source)
+            {
+                let recipe = source.extension().is_some_and(|x| x == "sculta");
+                let mut input = GeometryInput {
+                    blueprint: path.into(),
+                    kind: if recipe { "sculta" } else { "glb" },
+                    source: source.clone(),
+                    libraries: vec![],
+                    bindings: BTreeSet::new(),
+                    imports: BTreeSet::new(),
+                };
+                if !source.is_file() {
+                    let hint = if stack.is_empty() {
+                        format!(
+                            "Supply a root Sculta recipe, a root GLB or {}_raw.glb.",
+                            self.out_stem
+                        )
+                    } else {
+                        format!(
+                            "Supply the expanded geometry for {id}, or mark the part as a proxy."
+                        )
+                    };
+                    report.error("missing_geometry", &source, hint);
+                } else if recipe {
+                    let out = if stack.is_empty() {
+                        self.root_glb.clone()
+                    } else {
+                        dir.join(format!("{}.glb", stem(path)))
+                    };
+                    if !stack.is_empty() {
+                        self.child_glbs.insert(out.clone());
+                    }
+                    if self.recipes.iter().any(|r| r.output == out) {
+                        report.error(
+                            "output_collision",
+                            &out,
+                            "Two recipes target the same output.",
+                        );
+                    } else {
+                        match inspect_recipe(&mut input, spec, report) {
+                            Ok((text, generated)) => self.recipes.push(Recipe {
+                                key: format!("sculta:{id}"),
+                                path: source,
+                                output: out,
+                                source: text,
+                                generated,
+                                base: dir.to_owned(),
+                                imports: input.imports.clone(),
+                            }),
+                            Err(e) => report.error("invalid_recipe", &source, format!("{e:#}")),
+                        }
+                    }
+                } else if source.extension().is_none_or(|x| x != "glb") {
+                    report.error(
+                        "unsupported_operation",
+                        &source,
+                        "Use a .sculta recipe or supplied .glb geometry.",
+                    );
+                } else {
+                    check_glb(&source, report);
+                    if !stack.is_empty() {
+                        self.child_glbs.insert(source);
+                    }
+                }
+                report.geometry.push(input);
+            }
+        }
+        if depth == Some(0) {
+            return;
+        }
+        stack.push(path.to_owned());
+        for part in spec
+            .parts
+            .iter()
+            .filter(|p| p.detail_level == DetailLevel::Expanded)
+        {
+            if self.visits > 4096 {
+                break;
+            }
+            let child_id = if stack.len() == 1 {
+                part.id.clone()
+            } else {
+                format!("{id}/{}", part.id)
+            };
+            let supplied = part.sub_glb.as_ref().map(|s| dir.join(s));
+            let Some(rel) = &part.sub_blueprint else {
+                if assembled || part.ecad_source.is_some() {
+                    continue;
+                }
+                if let Some(glb) = supplied {
+                    check_glb(&glb, report);
+                    self.child_glbs.insert(glb.clone());
+                    report.geometry.push(GeometryInput {
+                        blueprint: path.into(),
+                        source: glb,
+                        kind: "glb",
+                        libraries: vec![],
+                        bindings: BTreeSet::new(),
+                        imports: BTreeSet::new(),
+                    });
+                } else {
+                    report.error(
+                        "missing_geometry",
+                        path,
+                        format!("Expanded part {child_id} needs sub_blueprint or sub_glb."),
+                    );
+                }
+                continue;
+            };
+            let child = dir.join(rel);
+            let Ok(child) = child.canonicalize() else {
+                report.error(
+                    "missing_blueprint",
+                    &child,
+                    format!("Missing child blueprint for {child_id}"),
+                );
+                continue;
+            };
+            let sub = match load_spec_file(&child) {
+                Ok(s) => s,
+                Err(e) => {
+                    report.error("invalid_blueprint", &child, format!("{e:#}"));
+                    continue;
+                }
+            };
+            self.child_specs.insert(child.clone());
+            let base = child.parent().unwrap();
+            let shape = base.join(format!("{}.glb", stem(&child)));
+            let recipe = base.join(format!("{}.sculta", stem(&child)));
+            let custom = sub
+                .build
+                .as_ref()
+                .and_then(|b| b.root_sculta.as_ref())
+                .map(|name| base.join(name));
+            let geometry = if assembled {
+                None
+            } else if supplied.as_ref().is_some_and(|s| *s != shape) {
+                supplied
+            } else if custom.is_some() {
+                custom
+            } else if recipe.is_file() {
+                Some(recipe)
+            } else if !shape.is_file() && child.with_extension("glb").is_file() {
+                Some(child.with_extension("glb"))
+            } else {
+                Some(shape)
+            };
+            self.visit(
+                &child,
+                &sub,
+                &child_id,
+                geometry,
+                depth.map(|n| n - 1),
+                stack,
+                assembled,
+                report,
+            );
+        }
+        stack.pop();
+    }
+}
+
+// Static operation vocabulary for Sculta Pipe 0.4.6. This deliberately does
+// not run the mesh evaluator. Only literal import paths are inspected.
+const OPERATIONS: &str =
+    "box cyl cylinder prism cone frustum sphere torus revolve arc_tube tube extrude2d pipe
+    hollow_cyl loft sheet thread helix sweep text3d text gear load import load_scene
+    load_solid bezier nurbs bspline clearance section features facts checkpoint rollback undo
+    units unit del remove group inst instance between tangents decal_anchor anchor sqrt sin
+    cos tan asin acos atan atan2 abs deg rad floor ceil round min max clamp pow rand range
+    add union cut sub diff intersect bevel shell extrude inset subsurf subdiv move translate
+    rot rotate scale align_z0 align on place_on mat material color mirror pattern_linear
+    array pattern_radial radial decimate lod smooth flat solidify deform unwrap uv vcolor
+    bake_color remesh bisect pivot";
+
+fn inspect_recipe(
+    input: &mut GeometryInput,
+    spec: &BlueprintSpec,
+    report: &mut PreflightReport,
+) -> Result<(String, bool)> {
+    let dir = input.blueprint.parent().unwrap();
+    if let Some(cfg) = &spec.build {
+        input.libraries = cfg.geometry_libraries.clone();
+    }
+    let mut text = recipe::library_source(dir, spec.build.as_ref())?;
+    let source = fs::read_to_string(&input.source)?;
+    if !source.lines().any(|l| !recipe::code(l).trim().is_empty()) {
+        report.error("missing_geometry", &input.source, "The recipe is empty.");
+    }
+    let mut known: BTreeSet<String> = OPERATIONS.split_whitespace().map(str::to_string).collect();
+    for line in text.lines().chain(source.lines()) {
+        if let Some(name) = recipe::definition(&recipe::code(line)) {
+            if !known.insert(name.to_string()) {
+                report.issue(
+                    report.native_only,
+                    "duplicate_function",
+                    &input.source,
+                    None,
+                    format!("Function {name} shadows another definition."),
+                );
+            }
+        }
+    }
+    // Report the original library/location, rather than synthetic merged line numbers.
+    for library in &input.libraries {
+        let path = dir.join(library);
+        check_operations(
+            &path,
+            &fs::read_to_string(&path)?,
+            &known,
+            report,
+            dir,
+            &mut input.imports,
+        );
+    }
+    check_operations(
+        &input.source,
+        &source,
+        &known,
+        report,
+        dir,
+        &mut input.imports,
+    );
+    // Read the declared variables first so that a typo in another binding
+    // does not hide the remaining diagnostics.
+
+    let mut valid = true;
+    for (i, line) in source.lines().enumerate() {
+        let error = match recipe::binding(line) {
+            Err(e) => e.to_string(),
+            Ok(Some((_, name))) if !spec.vars.contains_key(name) => format!(
+                "Unknown # @bluedraft variable {name}. Declare it in [vars] or fix the binding."
+            ),
+            Ok(Some((_, name))) => {
+                input.bindings.insert(name.into());
+                continue;
+            }
+            Ok(None) => continue,
+        };
+        valid = false;
+        report.issue(true, "unbound_parameter", &input.source, Some(i + 1), error);
+    }
+    let unused: Vec<_> = spec
+        .vars
+        .keys()
+        .filter(|k| !input.bindings.contains(*k))
+        .cloned()
+        .collect();
+    if !unused.is_empty() {
+        report.issue(
+            false, "no_direct_binding", &input.source, None,
+            format!("No direct geometry binding for {}. Layout-only and derived inputs can be intentional.",unused.join(", ")),
+        );
+    }
+    let generated = !text.is_empty() || !input.bindings.is_empty();
+    if valid && !input.bindings.is_empty() {
+        let params = solve_blueprint(spec)?;
+        text.push_str(&recipe::bind_sculta(&source, &params)?);
+    } else {
+        text.push_str(&source);
+    }
+    Ok((text, generated))
+}
+
+fn check_operations(
+    path: &Path,
+    source: &str,
+    known: &BTreeSet<String>,
+    report: &mut PreflightReport,
+    dir: &Path,
+    imports: &mut BTreeSet<PathBuf>,
+) {
+    for (i, line) in source.lines().enumerate() {
+        let clean = recipe::code(line);
+        for (offset, _) in clean.match_indices('(') {
+            let prefix = clean[..offset].trim_end();
+            let name = prefix
+                .rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .next()
+                .unwrap_or_default();
+            if matches!(name, "load" | "import" | "load_scene" | "load_solid") {
+                let arg = line[offset + 1..].trim_start();
+                let arg = arg
+                    .split_once('=')
+                    .filter(|(k, _)| matches!(k.trim(), "path" | "file"))
+                    .map_or(arg, |(_, v)| v.trim_start());
+                if let Some(file) = quoted_path(arg) {
+                    let file = dir.join(file);
+                    if !file.is_file() {
+                        report.issue(
+                            true,
+                            "missing_geometry",
+                            path,
+                            Some(i + 1),
+                            format!("Cannot load {}", file.display()),
+                        );
+                    }
+                    if file.is_file() && file.extension().is_some_and(|e| e == "glb") {
+                        check_glb(&file, report);
+                    }
+                    imports.insert(file);
+                } else {
+                    report.issue(
+                        report.native_only, "unresolved_import",path,Some(i+1),
+                        "Use a literal path relative to the blueprint for a reproducible mesh import.",
+                    );
+                }
+            }
+            if name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+                && !known.contains(name)
+            {
+                report.issue(
+                    report.native_only,"unsupported_operation",path,Some(i+1),
+                    format!("Unknown Sculta operation {name}(). Check sculta spec or define a reusable def function."),
+                );
+            }
+        }
+    }
+}
+
+fn quoted_path(arg: &str) -> Option<&str> {
+    let quote = arg.chars().next().filter(|c| matches!(c, '"' | '\''))?;
+    let (path, rest) = arg[1..].split_once(quote)?;
+    rest.trim_start().starts_with([',', ')']).then_some(path)
+}
+
+fn native_baker(dir: &Path, program: &Path, project_override: bool) -> bool {
+    use std::io::Read;
+    // Trust the user's configured toolchain, never a look-alike in the project.
+    let expected = format!("bluedraft-baker{}", std::env::consts::EXE_SUFFIX);
+    if program.file_name().is_none_or(|s| s != expected.as_str())
+        || (project_override && resolve_baker(dir, None).as_deref() != Some(program))
+        || std::env::var_os("BLUEDRAFT_BAKER_SCRIPT").is_some_and(|s| !s.is_empty())
+    {
+        return false;
+    }
+    let mut magic = [0u8; 2];
+    fs::File::open(program)
+        .and_then(|mut f| f.read_exact(&mut magic))
+        .is_ok()
+        && &magic != b"#!"
+}
+
+fn check_glb(path: &Path, report: &mut PreflightReport) {
+    use std::io::Read;
+    if !path.is_file() {
+        report.error("missing_geometry", path, "Supply the referenced GLB.");
+        return;
+    }
+    let valid = (|| -> std::io::Result<bool> {
+        let mut f = fs::File::open(path)?;
+        let mut header = [0u8; 12];
+        f.read_exact(&mut header)?;
+        let size = u32::from_le_bytes(header[8..].try_into().unwrap()) as u64;
+        Ok(&header[..8] == b"glTF\x02\0\0\0" && size >= 20 && size == f.metadata()?.len())
+    })();
+    if !matches!(valid, Ok(true)) {
+        report.error(
+            "invalid_geometry",
+            path,
+            "Missing or invalid glTF 2.0 binary header or file length.",
+        );
+    }
+}

@@ -1,10 +1,12 @@
 //! Portable source archives. Reading, editing and inspecting an archive never
 //! runs its scripts. A package is an immutable input, never a build result.
 pub mod digest;
+pub mod recipe;
 use anyhow::{bail, ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use bluedraft_engine::{hierarchy, BlueprintSpec};
 pub use digest::sha256_hex;
+pub use recipe::bind_sculta;
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -152,6 +154,7 @@ fn dependencies(spec: &BlueprintSpec) -> Vec<&str> {
         }
     }
     if let Some(b) = &spec.build {
+        deps.extend(b.geometry_libraries.iter().map(String::as_str));
         for f in [
             &b.root_sculta,
             &b.bake_config,
@@ -563,7 +566,8 @@ fn compile_part(spec_path: &Path, seen: &mut BTreeSet<PathBuf>) -> Result<PathBu
         "assembly output collides with input {stem}.glb"
     );
     let bound = base.join(format!(".{stem}.bound.sculta"));
-    let source = bind_sculta(&fs::read_to_string(file)?, &params)?;
+    let mut source = recipe::library_source(base, spec.build.as_ref())?;
+    source.push_str(&bind_sculta(&fs::read_to_string(file)?, &params)?);
     fs::File::create_new(&bound)?.write_all(source.as_bytes())?;
     let result = std::process::Command::new("sculta")
         .arg("eval")
@@ -583,32 +587,4 @@ fn compile_part(spec_path: &Path, seen: &mut BTreeSet<PathBuf>) -> Result<PathBu
             .collect::<String>()
     );
     Ok(glb)
-}
-
-// An author can keep their .sculta valid for standalone use by writing
-// width = 76.0 # @bluedraft W. Only replace annotated numeric bindings.
-pub fn bind_sculta(
-    source: &str,
-    solved: &bluedraft_engine::solve::SolvedBlueprint,
-) -> Result<String> {
-    let mut result = String::new();
-    for line in source.lines() {
-        if let Some((lhs, variable)) = line.split_once("# @bluedraft ") {
-            let (name, _) = lhs
-                .split_once('=')
-                .context("expected assignment for @bluedraft")?;
-            let v = solved
-                .vars
-                .get(variable.trim())
-                .with_context(|| format!("unknown binding {variable}"))?;
-            if !v.is_finite() {
-                bail!("non-finite binding")
-            }
-            result.push_str(&format!("{}= {v}", name));
-        } else {
-            result.push_str(line)
-        }
-        result.push('\n');
-    }
-    Ok(result)
 }

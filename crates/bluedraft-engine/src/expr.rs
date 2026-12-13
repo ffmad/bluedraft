@@ -312,6 +312,9 @@ fn eval_fn(name: &str, args: &[f64]) -> Result<f64> {
         }
         "clamp" => {
             check_n(3)?;
+            if !args[1].is_finite() || !args[2].is_finite() || args[1] > args[2] {
+                bail!("clamp requires finite, ordered bounds");
+            }
             Ok(args[0].clamp(args[1], args[2]))
         }
         "floor" => {

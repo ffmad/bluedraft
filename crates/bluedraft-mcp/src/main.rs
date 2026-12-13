@@ -294,6 +294,24 @@ fn tool_definitions() -> Value {
             }
         },
         {
+            "name": "preflight",
+            "description": "Read-only static build inspection. Returns passed, selected geometry sources, bindings and diagnostics with paths and lines. No tools or scripts are run. Use native_only=true before build.",
+            "annotations": {"readOnlyHint": true},
+            "inputSchema": {
+                "type": "object",
+                "required": ["spec"],
+                "properties": {
+                    "spec": { "type": "string" },
+                    "native_only": { "type": "boolean", "default": false },
+                    "skip_bake": { "type": "boolean", "default": false },
+                    "skip_dfm": { "type": "boolean", "default": false },
+                    "dfm_process": { "type": "string", "enum": ["fdm", "sla", "mold", "cnc"] },
+                    "max_depth": { "type": "integer", "minimum": 0 },
+                    "strict": { "type": "boolean", "default": true }
+                }
+            }
+        },
+        {
             "name": "build",
             "description": "Run the content-hashed incremental BlueDraft build DAG (solve -> parallel sculta -> assemble -> emit-ecad -> verify-geo -> dfm -> decals -> bake -> animate -> verify-tex) skipping unchanged stages.",
             "inputSchema": {
@@ -301,6 +319,7 @@ fn tool_definitions() -> Value {
                 "required": ["spec"],
                 "properties": {
                     "spec": { "type": "string" },
+                    "native_only": { "type": "boolean", "default": false, "description":"Block project script hooks and unknown operations before building." },
                     "force": { "type": "boolean", "default": false },
                     "dry_run": { "type": "boolean", "default": false },
                     "skip_bake": { "type": "boolean", "default": false },
@@ -863,7 +882,7 @@ fn handle_tool_call(session: &mut Session, name: &str, args: &Value) -> Value {
                 Err(e) => err_text(format!("dfm: {e}")),
             }
         }
-        "build" => {
+        "preflight" | "build" => {
             let Some(sp) = args.get("spec").and_then(|v| v.as_str()) else {
                 return err_text("missing `spec`");
             };
@@ -875,6 +894,10 @@ fn handle_tool_call(session: &mut Session, name: &str, args: &Value) -> Value {
                 None => None,
             };
             let opts = BuildOptions {
+                native_only: args
+                    .get("native_only")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
                 force: args.get("force").and_then(|v| v.as_bool()).unwrap_or(false),
                 dry_run: args
                     .get("dry_run")
@@ -900,6 +923,10 @@ fn handle_tool_call(session: &mut Session, name: &str, args: &Value) -> Value {
                     .unwrap_or(true),
                 ..BuildOptions::default()
             };
+            if name == "preflight" {
+                let report = bluedraft_core::build::preflight(Path::new(sp), &opts);
+                return ok_text(serde_json::to_string_pretty(&report).unwrap_or_default());
+            }
             match run_build_pipeline(Path::new(sp), &opts) {
                 Ok(rep) => ok_text(serde_json::to_string_pretty(&rep).unwrap_or_default()),
                 Err(e) => err_text(format!("build: {e}")),
@@ -996,7 +1023,18 @@ fn main() {
                 "result": {
                     "protocolVersion": "2024-11-05",
                     "capabilities": { "tools": {} },
-                    "serverInfo": { "name": "bluedraft-mcp", "version": env!("CARGO_PKG_VERSION") }
+                    "serverInfo": { "name": "bluedraft-mcp", "version": env!("CARGO_PKG_VERSION") },
+                    "instructions": concat!(
+                        "Reuse the current BlueDraft project and supplied geometry. ",
+                        "Keep dimensions, placements, joints and constraints in the blueprint. ",
+                        "Bind editable Sculta geometry to blueprint parameters. ",
+                        "Use preflight with native_only=true. Resolve errors before calling build with the same options. ",
+                        "Use shared Sculta def functions in [build].geometry_libraries for reusable geometry. ",
+                        "Use the native build and verification tools in trusted workspaces. ",
+                        "Do not write custom scripts to generate geometry, assemble meshes or replace build steps. ",
+                        "Report any unsupported operation. When using Companion, verify the model opens ",
+                        "in the same project and return its local link."
+                    )
                 }
             })),
             "notifications/initialized" => None,

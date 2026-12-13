@@ -300,6 +300,12 @@ enum Commands {
     /// Content-hashed incremental build DAG runner (solve -> parallel sculta -> assemble -> emit-ecad -> verify-geo -> dfm -> decals -> bake -> animate -> verify-tex)
     Build {
         spec: PathBuf,
+        /// Inspect active sources, bindings, operations and hooks without running tools or writing files
+        #[arg(long, conflicts_with_all = ["force", "dry_run"])]
+        preflight: bool,
+        /// Reject external scripts and unrecognized operations before any build stages
+        #[arg(long)]
+        native_only: bool,
         /// Force rebuild of every stage ignoring `.bluedraft_cache.json`
         #[arg(long, default_value_t = false)]
         force: bool,
@@ -919,6 +925,8 @@ fn main() -> Result<()> {
         }
         Commands::Build {
             spec,
+            preflight,
+            native_only,
             force,
             dry_run,
             skip_bake,
@@ -934,6 +942,7 @@ fn main() -> Result<()> {
         } => {
             let parsed_proc = dfm_process.as_deref().map(DfmProcess::parse).transpose()?;
             let opts = BuildOptions {
+                native_only,
                 force,
                 dry_run,
                 skip_bake,
@@ -946,6 +955,26 @@ fn main() -> Result<()> {
                 max_depth,
                 emit_proxies: !no_proxies,
             };
+            if preflight {
+                let report = bluedraft_core::build::preflight(&spec, &opts);
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                } else {
+                    println!("{}", report.summary());
+                    for g in &report.geometry {
+                        println!(
+                            "  [{}] {} -> {}",
+                            g.kind,
+                            g.blueprint.display(),
+                            g.source.display()
+                        );
+                    }
+                }
+                if !report.passed {
+                    std::process::exit(3);
+                }
+                return Ok(());
+            }
             let report = run_build_pipeline(&spec, &opts)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&report)?);

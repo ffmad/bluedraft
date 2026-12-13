@@ -39,6 +39,40 @@ Both models have 23 meshes. Each desk uses one appliance with two fasteners. The
 
 Use `instance_path` to locate one occurrence, for example `deskB/appliance/mount_r/stem`. Its mesh name is `deskB__appliance__mount_r__stem`. Editing `bolt.bp.toml` changes the shared definition. The loft uses metres, the desks use centimetres and the appliances and fasteners use millimetres.
 
+## Check the inputs before building
+
+Run this from the checkout with BlueDraft on your path. Use the project's own root file and the same depth and stage flags on both commands.
+
+```sh
+bluedraft build examples/shared-geometry/sample.bp.toml --preflight --native-only --strict --json
+bluedraft build examples/shared-geometry/sample.bp.toml --native-only --strict --json
+```
+
+The first command reads the active blueprint tree without writing files, starting a subprocess or relying on an existing GLB. A blocked check prints the report and exits with code 3. The MCP tool `preflight` accepts the same inputs as `build` for this check. Set `native_only` to true for both calls. Check `passed` and resolve the errors in `diagnostics` before calling `build`. Inspect `geometry` for each source, library, imported mesh and bound parameter. Use `--dry-run` separately to inspect the stage cache.
+
+- Missing active sources and invalid bindings block the build. A variable without a direct binding is advisory because it may control a placement or another variable.
+- The check recognizes Sculta Pipe 0.4.6 operation names and local functions. Literal `load("mesh.glb")` paths resolve from the calling blueprint directory. Include imported assets with `project pack --include` when sharing. Preflight checks names and input files. Sculta evaluates expressions and constructs meshes during the real build. Geometry, materials and motion still need their verification stages.
+- Active external hooks are listed, including automatically discovered decal and post-bake scripts, ECAD runners and legacy baker overrides. The decal stage can run even with `--skip-bake`. The `--native-only` flag blocks these hooks, unknown build keys, unrecognized operations and unresolved import paths before any writes. Ordinary trusted builds retain support for legacy hooks. Use a trusted toolchain and workspace. This flag cannot sandbox executables on your PATH or discover scripts someone ran outside BlueDraft.
+
+## Reuse geometry functions
+
+The [shared geometry example](examples/shared-geometry/sample.bp.toml) mounts the same child twice. Both blueprint files declare their own dependencies.
+
+```toml
+[build]
+geometry_libraries = ["shapes.sculta"]
+```
+
+Put one named Sculta expression per line in [shapes.sculta](examples/shared-geometry/shapes.sculta). Keep units, scene nodes and parameter bindings in the [calling recipe](examples/shared-geometry/part.sculta). Pass dimensions as function arguments.
+
+```text
+def panel(w,d,h) = (box(w,d,h) | bevel(vertical,2,segs=3))
+```
+
+Change `D = 8` to `D = 6` in [part.bp.toml](examples/shared-geometry/part.bp.toml) and rebuild. Both inserts change from 8 mm to 6 mm. The center mesh stays cached. A change to the shared function invalidates both geometry recipes. Packing includes the library and detailed preview uses the same bindings.
+
+The installed Rust geometry engine evaluates these expressions. Keep reusable operations in project files. If a mathematical primitive is missing, describe its inputs, units and expected result and add a tested operation to the engine through normal code review. BlueDraft never compiles project-supplied Rust plugins during preflight or recipe loading.
+
 ## Package your own design
 
 ```sh

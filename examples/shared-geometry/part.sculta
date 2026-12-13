@@ -1,0 +1,4 @@
+units("mm")
+_width = 1 # @bluedraft W
+_depth = 1 # @bluedraft D
+inner = panel(_width,_depth,20) | move(0,0,10) | mat("metal",color=(0.21,0.22,0.26),roughness=0.4,metallic=0.8)

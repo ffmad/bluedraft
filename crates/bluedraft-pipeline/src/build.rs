@@ -20,10 +20,10 @@ use bluedraft_engine::dfm::{run_dfm_check, DfmOptions, DfmProcess};
 use bluedraft_engine::ecad::emit_ecad_constraints;
 use bluedraft_engine::emit::{emit_blueprint_svg, emit_sculta_params};
 use bluedraft_engine::hierarchy::{
-    assemble_glbs_at_depth, load_spec_file, merge_world_glb_into_file,
-    solve_blueprint_tree_at_depth, solve_recursive_at_depth,
+    assemble_glbs_at_depth, merge_world_glb_into_file, solve_blueprint_tree_at_depth,
+    solve_recursive_at_depth,
 };
-use bluedraft_engine::schema::{BuildPipelineSpec, DetailLevel};
+use bluedraft_engine::schema::BuildPipelineSpec;
 use bluedraft_engine::solve::solve_blueprint;
 use bluedraft_engine::verify_geo::verify_geometry;
 use bluedraft_engine::verify_tex::verify_textures;
@@ -38,6 +38,8 @@ use std::time::Instant;
 pub struct BuildOptions {
     pub force: bool,
     pub dry_run: bool,
+    /// Reject external project hooks and unsupported operations before writing any outputs.
+    pub native_only: bool,
     pub skip_bake: bool,
     pub skip_dfm: bool,
     pub strict: bool,
@@ -56,6 +58,7 @@ impl Default for BuildOptions {
         Self {
             force: false,
             dry_run: false,
+            native_only: false,
             skip_bake: false,
             skip_dfm: false,
             strict: false,
@@ -100,47 +103,12 @@ struct BuildCacheFile {
     stages: BTreeMap<String, String>,
 }
 
-fn collect_expanded(
-    path: &Path,
-    prefix: &str,
-    depth: u32,
-    limit: Option<u32>,
-    active: &mut Vec<PathBuf>,
-    jobs: &mut Vec<(String, PathBuf)>,
-) -> Result<()> {
-    if limit.is_some_and(|n| depth >= n) {
-        return Ok(());
-    }
-    let abs = fs::canonicalize(path)?;
-    if active.contains(&abs) || depth > 64 {
-        bail!("recursive assembly at {:?}", path)
-    }
-    active.push(abs);
-    let spec = load_spec_file(path)?;
-    for p in &spec.parts {
-        if p.detail_level != DetailLevel::Expanded {
-            continue;
-        }
-        if let Some(rel) = &p.sub_blueprint {
-            let child = path.parent().unwrap().join(rel).canonicalize()?;
-            if active.contains(&child) {
-                bail!("cyclic blueprint at {:?}", child)
-            }
-            let id = format!("{prefix}{}", p.id);
-            // One compilation per file even when several instances mount it.
-            if !jobs.iter().any(|(_, v)| *v == child) {
-                jobs.push((id.clone(), child.clone()));
-            }
-            collect_expanded(&child, &format!("{id}/"), depth + 1, limit, active, jobs)?;
-        }
-    }
-    active.pop();
-    Ok(())
-}
+mod preflight;
+pub use preflight::{preflight, Diagnostic, GeometryInput, PreflightReport};
 
 use bluedraft_project::digest::Sha256;
 pub use bluedraft_project::{bind_sculta, sha256_hex};
-use bluedraft_toolchain::{baker_command, baker_inputs, resolve_baker, resolve_ecad_runner};
+use bluedraft_toolchain::{baker_command, baker_inputs};
 
 /// Run the full incremental content-hashed BlueDraft build DAG on `spec_path`.
 pub fn run_build_pipeline(spec_path: &Path, opts: &BuildOptions) -> Result<BuildReport> {
@@ -150,19 +118,12 @@ pub fn run_build_pipeline(spec_path: &Path, opts: &BuildOptions) -> Result<Build
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
-    let spec = load_spec_file(&spec_abs)?;
-    let cfg: BuildPipelineSpec = spec.build.clone().unwrap_or_default();
-
-    let stem = cfg.output_stem.clone().unwrap_or_else(|| {
-        let s = spec_abs
-            .file_stem()
-            .and_then(|x| x.to_str())
-            .unwrap_or("asset");
-        s.strip_suffix(".bp").unwrap_or(s).to_string()
-    });
-
-    let depth_tag = opts.max_depth.map(|d| format!("_L{d}")).unwrap_or_default();
-    let out_stem = format!("{stem}{depth_tag}");
+    let (inputs, spec) = preflight::Inputs::checked(&spec_abs, opts)?;
+    let cfg = spec.build.clone().unwrap_or_default();
+    let depth_tag = inputs.depth_tag;
+    let out_stem = inputs.out_stem;
+    let child_specs = inputs.child_specs;
+    let root_glb_path = inputs.root_glb;
 
     let cache_path = work_dir.join(format!(".bluedraft_cache{depth_tag}.json"));
     let mut cache = if opts.force {
@@ -176,16 +137,6 @@ pub fn run_build_pipeline(spec_path: &Path, opts: &BuildOptions) -> Result<Build
 
     let mut stages: Vec<StageResult> = Vec::new();
 
-    // Collect ONLY actively-expanded child blueprint paths within `max_depth`
-    let mut child_specs = Vec::new();
-    collect_expanded(
-        &spec_abs,
-        "",
-        0,
-        opts.max_depth,
-        &mut vec![],
-        &mut child_specs,
-    )?;
     let policy = format!(
         "assembly-mass-v2:{}:{:?}:{}:{}:{}:{}:{}:{:?}:{}",
         env!("CARGO_PKG_VERSION"),
@@ -208,7 +159,7 @@ pub fn run_build_pipeline(spec_path: &Path, opts: &BuildOptions) -> Result<Build
     solve_hasher
         .update(format!("depth={:?}:proxies={}:", opts.max_depth, opts.emit_proxies).as_bytes());
     hash_file_into(&mut solve_hasher, &spec_abs)?;
-    for (_, cp) in &child_specs {
+    for cp in &child_specs {
         if cp.exists() {
             hash_file_into(&mut solve_hasher, cp)?;
         }
@@ -271,13 +222,10 @@ pub fn run_build_pipeline(spec_path: &Path, opts: &BuildOptions) -> Result<Build
         fs::write(&bp_svg_path, emit_blueprint_svg(&solved_tree))?;
         fs::write(&solved_sculta_path, emit_sculta_params(&solved_root))?;
         if !child_specs.is_empty() {
-            let rec = solve_recursive_at_depth(&spec_abs, opts.max_depth)?;
-            if !rec.all_passed && opts.strict {
-                bail!(
-                    "recursive solve failed contract checks: {:?}",
-                    rec.contract_errors
-                );
-            }
+            let rec = match inputs.contracts {
+                Some(rec) => rec,
+                None => solve_recursive_at_depth(&spec_abs, opts.max_depth)?,
+            };
             fs::write(&rec_report_path, serde_json::to_string_pretty(&rec)?)?;
         }
         cache.stages.insert("solve".to_string(), solve_hash.clone());
@@ -298,41 +246,6 @@ pub fn run_build_pipeline(spec_path: &Path, opts: &BuildOptions) -> Result<Build
     }
 
     // --- STAGE 2: PARALLEL SCULTA COMPILE (ROOT + CHILDREN) ---
-    let root_sculta = resolve_root_sculta(&work_dir, &stem, &cfg);
-    let root_glb_path = root_sculta
-        .as_ref()
-        .map(|p| p.with_extension("glb"))
-        .unwrap_or_else(|| work_dir.join(format!("{stem}_root.glb")));
-
-    let mut recipe_specs = BTreeMap::new();
-    let mut sculta_jobs: Vec<(String, PathBuf, PathBuf)> = Vec::new();
-    if let Some(ref rs) = root_sculta {
-        recipe_specs.insert(rs.clone(), spec_abs.clone());
-        sculta_jobs.push(("sculta:root".to_string(), rs.clone(), root_glb_path.clone()));
-    }
-    for (pid, cbp) in &child_specs {
-        let csc = cbp.with_extension("").with_extension("sculta");
-        // Handle `foo.bp.toml` -> `foo.sculta`
-        let csc = if csc.exists() {
-            csc
-        } else {
-            let s = cbp
-                .file_name()
-                .and_then(|x| x.to_str())
-                .unwrap_or("")
-                .trim_end_matches(".toml")
-                .trim_end_matches(".bp");
-            cbp.parent()
-                .unwrap_or(&work_dir)
-                .join(format!("{s}.sculta"))
-        };
-        if csc.exists() {
-            let cgl = csc.with_extension("glb");
-            recipe_specs.insert(csc.clone(), cbp.clone());
-            sculta_jobs.push((format!("sculta:{pid}"), csc, cgl));
-        }
-    }
-
     struct TempRecipes(Vec<PathBuf>);
     impl Drop for TempRecipes {
         fn drop(&mut self) {
@@ -342,13 +255,18 @@ pub fn run_build_pipeline(spec_path: &Path, opts: &BuildOptions) -> Result<Build
         }
     }
     let mut temp_recipes = TempRecipes(Vec::new());
-    let mut dirty_sculta: Vec<(String, PathBuf, PathBuf, String)> = Vec::new();
-    for (stage_key, sc_path, out_glb) in &sculta_jobs {
+    let mut dirty_sculta = Vec::new();
+    for job in &inputs.recipes {
+        let (stage_key, sc_path, out_glb) = (&job.key, &job.path, &job.output);
         let mut h = Sha256::new();
-        hash_file_into(&mut h, sc_path)?;
-        h.update(solve_hash.as_bytes());
-        if solved_sculta_path.exists() {
-            hash_file_into(&mut h, &solved_sculta_path)?;
+        // Dimensions are part of the bound text. Unrelated blueprint edits
+        // should not trigger a fresh compile of every geometry source.
+        h.update(b"bound-recipe-v1:");
+        h.update(job.output.as_os_str().as_encoded_bytes());
+        h.update(&(job.source.len() as u64).to_le_bytes());
+        h.update(job.source.as_bytes());
+        for path in &job.imports {
+            hash_file_into(&mut h, path)?;
         }
         let hhex = h.finish_hex();
         if !opts.force
@@ -373,9 +291,7 @@ pub fn run_build_pipeline(spec_path: &Path, opts: &BuildOptions) -> Result<Build
                 detail: "modified .sculta".to_string(),
             });
         } else {
-            let authored = fs::read_to_string(sc_path)?;
-            let input = if authored.contains("# @bluedraft ") {
-                let params = solve_blueprint(&load_spec_file(&recipe_specs[sc_path])?)?;
+            let input = if job.generated {
                 let generated = sc_path.with_extension(format!(
                     "{}.{}.bound.sculta",
                     std::process::id(),
@@ -383,12 +299,12 @@ pub fn run_build_pipeline(spec_path: &Path, opts: &BuildOptions) -> Result<Build
                 ));
                 let mut file = fs::File::create_new(&generated)?;
                 temp_recipes.0.push(generated.clone());
-                std::io::Write::write_all(&mut file, bind_sculta(&authored, &params)?.as_bytes())?;
+                std::io::Write::write_all(&mut file, job.source.as_bytes())?;
                 generated
             } else {
                 sc_path.clone()
             };
-            dirty_sculta.push((stage_key.clone(), input, out_glb.clone(), hhex));
+            dirty_sculta.push((job, input, hhex));
         }
     }
 
@@ -396,11 +312,13 @@ pub fn run_build_pipeline(spec_path: &Path, opts: &BuildOptions) -> Result<Build
         let results: Vec<Result<(String, String, StageResult)>> = std::thread::scope(|s| {
             let handles: Vec<_> = dirty_sculta
                 .iter()
-                .map(|(key, sc_path, out_glb, hhex)| {
+                .map(|(job, sc_path, hhex)| {
+                    let (key, out_glb) = (&job.key, &job.output);
                     let wd = work_dir.clone();
                     s.spawn(move || {
                         let ts = Instant::now();
                         let out = Command::new("sculta")
+                            .current_dir(&job.base)
                             .arg("eval")
                             .arg(sc_path)
                             .arg("--strict")
@@ -507,22 +425,9 @@ pub fn run_build_pipeline(spec_path: &Path, opts: &BuildOptions) -> Result<Build
 
     // --- STAGE 4: OPTIONAL HEADLESS CODE-FIRST ECAD + AUTOROUTING (`bluedraft-ecad`) ---
     let mut active_ecad_glbs: Vec<(String, PathBuf)> = Vec::new();
-    let ecad_parts: Vec<(String, PathBuf)> = if opts.max_depth != Some(0) {
-        spec.parts
-            .iter()
-            .filter(|p| p.detail_level != DetailLevel::Proxy)
-            .filter_map(|p| {
-                p.ecad_source
-                    .as_ref()
-                    .map(|src| (p.id.clone(), work_dir.join(src)))
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
-
+    let ecad_parts = inputs.ecad_parts;
     if !ecad_parts.is_empty() {
-        let runner = resolve_ecad_runner(&work_dir, cfg.ecad_runner.as_deref());
+        let runner = inputs.runner;
         let ecad_report_path = work_dir.join("ecad_report.json");
         let ecad_strict = cfg.ecad_strict.unwrap_or(opts.strict);
         for (board_id, src_path) in &ecad_parts {
@@ -670,11 +575,9 @@ pub fn run_build_pipeline(spec_path: &Path, opts: &BuildOptions) -> Result<Build
     if root_glb_path.exists() {
         hash_file_into(&mut asm_h, &root_glb_path)?;
     }
-    for (_, _, cgl) in sculta_jobs
-        .iter()
-        .skip(if root_sculta.is_some() { 1 } else { 0 })
-    {
-        if cgl.exists() {
+    // Include supplied child GLBs as well as freshly compiled outputs.
+    for cgl in &inputs.child_glbs {
+        if cgl.is_file() {
             hash_file_into(&mut asm_h, cgl)?;
         }
     }
@@ -684,13 +587,6 @@ pub fn run_build_pipeline(spec_path: &Path, opts: &BuildOptions) -> Result<Build
         }
     }
     let asm_hash = asm_h.finish_hex();
-
-    if !root_glb_path.exists() && !raw_glb_path.exists() {
-        bail!(
-            "root GLB {:?} not found (no .sculta compiled and no prebuilt *_raw.glb)",
-            root_glb_path
-        );
-    }
 
     let t0 = Instant::now();
     if !opts.force
@@ -884,11 +780,7 @@ pub fn run_build_pipeline(spec_path: &Path, opts: &BuildOptions) -> Result<Build
     }
 
     // --- STAGE 7: OPTIONAL DECAL GENERATOR ---
-    let decal_script = resolve_script(
-        &work_dir,
-        cfg.decal_script.as_deref(),
-        &["make_*_decals.py", "make_decals.py"],
-    );
+    let decal_script = inputs.decals;
     if let Some(ref ds) = decal_script {
         let mut h = Sha256::new();
         hash_file_into(&mut h, ds)?;
@@ -937,17 +829,9 @@ pub fn run_build_pipeline(spec_path: &Path, opts: &BuildOptions) -> Result<Build
     }
 
     // --- STAGE 8: OPTIONAL PBR BAKE + POST-BAKE OPTICS ---
-    let bake_cfg_path = cfg
-        .bake_config
-        .as_deref()
-        .map(|s| work_dir.join(s))
-        .unwrap_or_else(|| work_dir.join("bake_config.json"));
-    let baker_script = resolve_baker(&work_dir, cfg.baker_script.as_deref());
-    let post_bake = resolve_script(
-        &work_dir,
-        cfg.post_bake_script.as_deref(),
-        &["apply_*_optics.py", "post_bake.py"],
-    );
+    let bake_cfg_path = inputs.bake_config;
+    let baker_script = inputs.baker;
+    let post_bake = inputs.post_bake;
     let baked_glb_path = work_dir.join(format!("{out_stem}_baked.glb"));
 
     let mut animate_src_glb = raw_glb_path.clone();
@@ -1244,10 +1128,7 @@ pub fn run_build_pipeline(spec_path: &Path, opts: &BuildOptions) -> Result<Build
 
 fn resolve_root_sculta(dir: &Path, stem: &str, cfg: &BuildPipelineSpec) -> Option<PathBuf> {
     if let Some(ref p) = cfg.root_sculta {
-        let cand = dir.join(p);
-        if cand.exists() {
-            return Some(cand);
-        }
+        return Some(dir.join(p));
     }
     for name in [
         format!("{stem}_root.sculta"),
@@ -1265,10 +1146,7 @@ fn resolve_root_sculta(dir: &Path, stem: &str, cfg: &BuildPipelineSpec) -> Optio
 
 fn resolve_script(dir: &Path, explicit: Option<&str>, patterns: &[&str]) -> Option<PathBuf> {
     if let Some(p) = explicit {
-        let cand = dir.join(p);
-        if cand.exists() {
-            return Some(cand);
-        }
+        return Some(dir.join(p));
     }
     let entries = fs::read_dir(dir).ok()?;
     let mut names: Vec<PathBuf> = entries

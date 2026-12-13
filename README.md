@@ -74,6 +74,14 @@ cargo install --locked --path crates/bluedraft-cli
 cargo install --locked --path crates/bluedraft-mcp
 ```
 
+### Working with an AI agent
+
+BlueDraft MCP sends build guidance when a client connects. For a CLI-only agent or a client that omits server instructions, copy this into the project brief.
+
+> Inspect the current BlueDraft project and reuse supplied geometry first. Keep dimensions, placement, constraints and joints in the blueprint. Bind editable geometry to its parameters using [Sculta recipes](PROJECTS.md). Use shared Sculta `def` functions for new geometry. Run `bluedraft build root.bp.toml --preflight --native-only --strict --json` with the project's actual root file. Resolve errors, then repeat without `--preflight` in a trusted workspace and check the resulting model. With MCP use `preflight` then `build` with `native_only: true` on both calls. Do not create custom scripts to generate geometry, assemble meshes or replace native build steps. If BlueDraft cannot express an operation, report the missing capability. When using Companion, verify the model opens in the same project and return its local link.
+
+### Connect a client
+
 For game exports from a standalone installation, point `BLUEDRAFT_OPTIMIZE_GLB` at the absolute path to `scripts/optimize_glb.mjs` in the checkout with its npm dependencies installed.
 
 Configure a local stdio MCP client with the executable on its `PATH` or use an absolute path.

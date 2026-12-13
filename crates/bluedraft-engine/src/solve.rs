@@ -427,6 +427,9 @@ pub fn solve_blueprint(spec: &BlueprintSpec) -> Result<SolvedBlueprint> {
                 if d.expr.is_none() {
                     let lo = d.min.unwrap_or(-1e4);
                     let hi = d.max.unwrap_or(1e4);
+                    if !lo.is_finite() || !hi.is_finite() || lo > hi {
+                        bail!("variable {k} requires finite bounds with min <= max");
+                    }
                     let init = d.initial.unwrap_or(0.5 * (lo + hi)).clamp(lo, hi);
                     free_vars.push((k.clone(), init, lo, hi));
                 }

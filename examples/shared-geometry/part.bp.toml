@@ -1,0 +1,21 @@
+[meta]
+name = "Side insert"
+units = "mm"
+
+[envelope]
+width = "W"
+height = 20
+depth = 10
+
+[vars]
+W = 20
+D = 8
+
+[build]
+geometry_libraries = ["shapes.sculta"]
+
+[[parts]]
+id = "inner"
+pos = [0, 10, 0]
+size = ["W", 20, "D"]
+material_class = "anodized_metal"

@@ -315,7 +315,13 @@ pub enum PartRole {
     Internal,
     Removable,
     Fastener,
-    #[serde(alias = "hardware", alias = "port", alias = "control", alias = "actuator", alias = "mechanism")]
+    #[serde(
+        alias = "hardware",
+        alias = "port",
+        alias = "control",
+        alias = "actuator",
+        alias = "mechanism"
+    )]
     PortHardware,
     #[serde(alias = "display", alias = "screen")]
     Optics,
@@ -1035,6 +1041,9 @@ pub struct BuildPipelineSpec {
     /// Root `.sculta` source file relative to the `.bp.toml` directory (auto-discovered if omitted).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root_sculta: Option<String>,
+    /// Ordered, blueprint-relative Sculta files containing reusable def expressions.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub geometry_libraries: Vec<String>,
     /// Optional PBR baker config JSON or TOML (default: auto-discover `bake_config.json`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bake_config: Option<String>,
@@ -1065,6 +1074,9 @@ pub struct BuildPipelineSpec {
     /// Fail build if ECAD DRC errors, unrouted nets, or shorts > 0 (default: true when `--strict` is set).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ecad_strict: Option<bool>,
+    /// Keep unknown build directives visible to preflight instead of silently dropping them.
+    #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub unsupported: BTreeMap<String, serde_json::Value>,
 }
 
 /// Declarative, domain-agnostic scene lighting & look-dev specification (`[lighting]`).
@@ -1278,7 +1290,9 @@ pub fn schema_reference_json() -> serde_json::Value {
             "verify_geo": "bluedraft verify-geo root.bp.toml assembled.glb --sweep-steps 36 --strict",
             "dfm": "bluedraft dfm root.bp.toml assembled.glb --process fdm|sla|mold|cnc [--heatmap] [--out dfm_report.json] [--strict]",
             "verify_tex": "bluedraft verify-tex root.bp.toml animated.glb --strict",
-            "build": "bluedraft build root.bp.toml [--force] [--skip-bake] [--dfm-process fdm|sla|mold|cnc] [--strict]",
+            "geometry": { "source": "[build].root_sculta", "libraries": "[build].geometry_libraries = ['shapes.sculta'] (one def per line)", "binding": "_width = 1 # @bluedraft W" },
+            "preflight": "bluedraft build root.bp.toml --preflight --native-only --json",
+            "build": "bluedraft build root.bp.toml [--native-only] [--force] [--skip-bake] [--dfm-process fdm|sla|mold|cnc] [--strict]",
             "animate": "bluedraft animate root.bp.toml baked.glb --out animated.glb",
             "sample": "bluedraft sample animated.glb --clip seq_open --frame 12 --fps 24 --out pose.glb",
             "preview": "bluedraft preview root.bp.toml baked.glb --out-dir preview --out-html viewer.html",
@@ -1384,7 +1398,10 @@ require_emissive = false
   bluedraft verify-geo root.bp.toml assembled.glb --sweep-steps 36 --strict
   bluedraft dfm root.bp.toml assembled.glb --process fdm|sla|mold|cnc --out dfm_report.json --strict
   bluedraft verify-tex root.bp.toml animated.glb --strict
-  bluedraft build root.bp.toml --strict
+  [build].geometry_libraries = ["shapes.sculta"] loads reusable Sculta def expressions.
+  Bind a scalar in the main recipe with: _width = 1 # @bluedraft W
+  bluedraft build root.bp.toml --preflight --native-only --json
+  bluedraft build root.bp.toml --native-only --strict
   bluedraft animate root.bp.toml baked.glb --out animated.glb
   bluedraft sample animated.glb --list
   bluedraft sample animated.glb --clip seq_open --frame 12 --fps 24 --out pose.glb
