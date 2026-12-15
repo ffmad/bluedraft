@@ -193,5 +193,59 @@ easing = "linear"
     );
     assert_eq!(result.status.code(), Some(1));
     assert!(result.stdout.is_empty());
+    // The joint selects a leaf inside a translated child instance. Preserve its
+    // world origin in both exports, with and without a static sibling.
+    for sibling in [false, true] {
+        let mut nested = geometry.clone();
+        nested["nodes"][0]["translation"] = json!([0.125, 0.0, 0.0]);
+        nested["nodes"].as_array_mut().unwrap().push(json!({
+            "name":"sub_chair", "translation":[0.5, 0.25, -0.75], "children":[0]
+        }));
+        nested["scenes"][0]["nodes"] = json!([1]);
+        if sibling {
+            nested["nodes"][1]["children"] = json!([0, 2]);
+            nested["nodes"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"name":"fixed","mesh":0}));
+        }
+        fs::write(dir.join("sub.glb"), pack(&nested, mesh_bin)).unwrap();
+        for mode in ["animate", "pose"] {
+            let mut args = vec![mode, "test.bp.toml", "sub.glb", "--out", "nested.glb"];
+            if mode == "pose" {
+                args.extend(["--mode", "open"]);
+            }
+            success(&dir, &args);
+            let (d, _) = unpack(&fs::read(dir.join("nested.glb")).unwrap());
+            let pi = if sibling { 3 } else { 2 };
+            assert_eq!(d["nodes"][pi]["children"], json!([0]));
+            assert_eq!(d["nodes"][0]["translation"], json!([0.375, 0.25, -0.75]));
+            assert_eq!(
+                d["nodes"][pi]["translation"][0],
+                if mode == "pose" { 2.25 } else { 0.25 }
+            );
+            if sibling {
+                assert_eq!(d["nodes"][1]["children"], json!([2]));
+            } else {
+                assert!(d["nodes"][1].get("children").is_none());
+            }
+        }
+    }
+    let mut affine = geometry.clone();
+    affine["nodes"].as_array_mut().unwrap().push(json!({
+        "children":[0],"scale":[2.0,1.0,1.0],"rotation":[0.0,0.0,1.0,0.0]
+    }));
+    affine["scenes"][0]["nodes"] = json!([1]);
+    affine["nodes"][0]["matrix"] = json!([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 1, 2, 3, 1]);
+    fs::write(dir.join("sub.glb"), pack(&affine, mesh_bin)).unwrap();
+    success(
+        &dir,
+        &["animate", "test.bp.toml", "sub.glb", "--out", "nested.glb"],
+    );
+    let (d, _) = unpack(&fs::read(dir.join("nested.glb")).unwrap());
+    assert_eq!(d["nodes"][0], affine["nodes"][0]);
+    assert_eq!(d["nodes"][2], affine["nodes"][1]);
+    assert_eq!(d["nodes"][3]["translation"][0], -0.25);
+    assert_eq!(d["nodes"][4]["children"], json!([3]));
     fs::remove_dir_all(dir).unwrap();
 }

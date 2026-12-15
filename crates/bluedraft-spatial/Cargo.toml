@@ -1,0 +1,20 @@
+[package]
+name = "bluedraft-spatial"
+description = "Offline batch capture analysis and evidence-based spatial decisions"
+version.workspace = true
+edition.workspace = true
+readme.workspace = true
+license-file.workspace = true
+repository.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+glam.workspace = true
+image.workspace = true
+serde.workspace = true
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+bluedraft-toolchain.workspace = true
+
+[[example]]
+name = "capture_preview"
+crate-type = ["cdylib"]

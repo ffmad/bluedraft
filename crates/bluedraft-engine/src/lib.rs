@@ -4,19 +4,29 @@
 pub mod animate;
 pub mod dfm;
 pub mod diff;
+pub mod digest;
 pub mod ecad;
 pub mod emit;
+pub mod evidence;
 pub mod expr;
+pub mod forms;
 mod gltf_input;
 pub mod hierarchy;
+pub mod layout;
+pub mod look;
+pub mod lookdev;
 pub mod mesh;
 pub mod plan;
+pub mod reduce;
 pub mod sample;
 pub mod schema;
 pub mod solve;
+pub mod spatial;
 pub mod standards;
 pub mod trace;
+pub mod verify_cache;
 pub mod verify_geo;
+pub mod verify_mech;
 pub mod verify_tex;
 
 pub use hierarchy::{

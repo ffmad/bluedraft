@@ -229,20 +229,8 @@ pub fn inject_glb_animations(
             .unwrap_or(DVec3::ZERO);
         let local_base_m = piv_world_m - parent_world_m;
 
-        // Offset each child's local translation cleanly so world geometry at rest stays 100% invariant
+        let pivot_children = rebase_for_pivot(&mut root, &matched_nodes, piv_world_m)?;
         for &ni in &matched_nodes {
-            let cur_t = read_node_t(&root["nodes"][ni]);
-            let prev_owner_world_m = node_owner_joint
-                .get(&ni)
-                .and_then(|oid| piv_world_by_joint.get(oid).copied())
-                .unwrap_or(DVec3::ZERO);
-            let delta = piv_world_m - prev_owner_world_m;
-            if let Some(obj) = root["nodes"][ni].as_object_mut() {
-                obj.insert(
-                    "translation".to_string(),
-                    json!([cur_t[0] - delta.x, cur_t[1] - delta.y, cur_t[2] - delta.z]),
-                );
-            }
             node_owner_joint.insert(ni, j.id.clone());
         }
 
@@ -252,23 +240,10 @@ pub fn inject_glb_animations(
             "name": format!("pivot_{}", j.id),
             "translation": [local_base_m.x, local_base_m.y, local_base_m.z],
             "rotation": [0.0, 0.0, 0.0, 1.0],
-            "children": matched_nodes
+            "children": pivot_children
         }));
 
-        // Remove reparented children from any previous parent node (ensuring strict single-parent glTF DAG)
         if let Some(nodes_arr) = root["nodes"].as_array_mut() {
-            for (ni, nd) in nodes_arr.iter_mut().enumerate() {
-                if ni == piv_idx {
-                    continue;
-                }
-                if let Some(ch) = nd.get_mut("children").and_then(|v| v.as_array_mut()) {
-                    ch.retain(|v| {
-                        v.as_u64()
-                            .map(|id| !matched_nodes.contains(&(id as usize)))
-                            .unwrap_or(true)
-                    });
-                }
-            }
             // Attach nested child pivot under its parent pivot if parent_joint exists
             if let Some(pp_idx) = parent_piv_idx {
                 if let Some(p_obj) = nodes_arr[pp_idx].as_object_mut() {
@@ -857,14 +832,8 @@ pub fn export_posed_glb(
                     continue;
                 }
                 let piv_m = DVec3::from_array(j.pivot) * scale_to_m;
-                for &ni in &matched {
-                    let cur_t = read_node_t(&root["nodes"][ni]);
-                    root["nodes"][ni].as_object_mut().unwrap().insert(
-                        "translation".to_string(),
-                        json!([cur_t[0] - piv_m.x, cur_t[1] - piv_m.y, cur_t[2] - piv_m.z]),
-                    );
-                    reparented.push(ni);
-                }
+                let pivot_children = rebase_for_pivot(&mut root, &matched, piv_m)?;
+                reparented.extend_from_slice(&matched);
                 let (delta_bp, q) = j.delta_at(j.range[1]);
                 let p = piv_m + delta_bp * scale_to_m;
                 let t_final = [p.x, p.y, p.z];
@@ -874,22 +843,8 @@ pub fn export_posed_glb(
                     "name": format!("posed_pivot_{}", j.id),
                     "translation": t_final,
                     "rotation": q_final,
-                    "children": matched
+                    "children": pivot_children
                 }));
-                if let Some(nodes_arr) = root["nodes"].as_array_mut() {
-                    for (ni, nd) in nodes_arr.iter_mut().enumerate() {
-                        if ni == piv_idx {
-                            continue;
-                        }
-                        if let Some(ch) = nd.get_mut("children").and_then(|v| v.as_array_mut()) {
-                            ch.retain(|v| {
-                                v.as_u64()
-                                    .map(|id| !matched.contains(&(id as usize)))
-                                    .unwrap_or(true)
-                            });
-                        }
-                    }
-                }
                 if let Some(s_nodes) = root["scenes"][scene_idx]["nodes"].as_array_mut() {
                     s_nodes.retain(|v| {
                         v.as_u64()
@@ -1050,11 +1005,7 @@ pub fn export_posed_glb(
     write_glb_raw(output_glb, &mut root, &mut bin)
 }
 
-fn filter_top_most_nodes(root: &Value, matched: &[usize]) -> Vec<usize> {
-    let nodes = match root.get("nodes").and_then(|v| v.as_array()) {
-        Some(a) => a,
-        None => return matched.to_vec(),
-    };
+fn node_parents(nodes: &[Value]) -> Vec<Option<usize>> {
     let mut parent_of = vec![None; nodes.len()];
     for (pi, nd) in nodes.iter().enumerate() {
         if let Some(ch) = nd.get("children").and_then(|v| v.as_array()) {
@@ -1067,20 +1018,106 @@ fn filter_top_most_nodes(root: &Value, matched: &[usize]) -> Vec<usize> {
             }
         }
     }
+    parent_of
+}
+
+fn filter_top_most_nodes(root: &Value, matched: &[usize]) -> Vec<usize> {
+    let Some(nodes) = root["nodes"].as_array() else {
+        return vec![];
+    };
+    let parents = node_parents(nodes);
+    let ids: BTreeSet<_> = matched.iter().copied().collect();
+    let mut seen = BTreeSet::new();
     matched
         .iter()
         .copied()
         .filter(|&ni| {
-            let mut cur = parent_of.get(ni).copied().flatten();
-            while let Some(p) = cur {
-                if matched.contains(&p) {
+            if !seen.insert(ni) {
+                return false;
+            }
+            let mut cur = parents[ni];
+            for _ in 0..parents.len() {
+                let Some(p) = cur else {
+                    return true;
+                };
+                if ids.contains(&p) {
                     return false;
                 }
-                cur = parent_of.get(p).copied().flatten();
+                cur = parents[p];
             }
-            true
+            false
         })
         .collect()
+}
+
+/// The solved pivot is in world space, while a GLB child is in *parent* space.
+/// At rest we need T(-pivot) × old_world. Fold translation-only assemblies
+/// directly into the local offset. Keep general affine chains intact instead
+/// of decomposing shear or emitting a node with both matrix and TRS.
+fn rebase_for_pivot(root: &mut Value, matched: &[usize], pivot: DVec3) -> Result<Vec<usize>> {
+    let tracked: BTreeSet<_> = root["animations"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|a| a["channels"].as_array().into_iter().flatten())
+        .filter_map(|c| c["target"]["node"].as_u64().map(|n| n as usize))
+        .collect();
+    let nodes = root["nodes"]
+        .as_array_mut()
+        .context("Expected glTF nodes")?;
+    let parents = node_parents(nodes);
+    let moving: BTreeSet<_> = matched.iter().copied().collect();
+    for n in nodes.iter_mut() {
+        if let Some(children) = n.get_mut("children").and_then(Value::as_array_mut) {
+            children.retain(|c| !c.as_u64().is_some_and(|id| moving.contains(&(id as usize))));
+            if children.is_empty() {
+                n.as_object_mut().unwrap().remove("children");
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(matched.len());
+    for &id in matched {
+        let mut chain = Vec::new();
+        let mut cur = parents[id];
+        while let Some(i) = cur {
+            if chain.len() >= parents.len() {
+                bail!("Cyclic glTF hierarchy at node {id}");
+            }
+            chain.push(i);
+            cur = parents[i];
+        }
+        if nodes[id].get("matrix").is_none()
+            && !tracked.contains(&id)
+            && chain.iter().all(|&i| {
+                ["matrix", "scale", "rotation"]
+                    .iter()
+                    .all(|k| nodes[i].get(*k).is_none())
+            })
+        {
+            let t = chain
+                .iter()
+                .fold(DVec3::from_array(read_node_t(&nodes[id])), |sum, &i| {
+                    sum + DVec3::from_array(read_node_t(&nodes[i]))
+                });
+            nodes[id]["translation"] = json!((t - pivot).to_array());
+            out.push(id);
+        } else {
+            let mut child = id;
+            for i in chain {
+                let mut frame = json!({"children":[child]});
+                for key in ["matrix", "translation", "rotation", "scale"] {
+                    if let Some(value) = nodes[i].get(key) {
+                        frame[key] = value.clone();
+                    }
+                }
+                child = nodes.len();
+                nodes.push(frame);
+            }
+            out.push(nodes.len());
+            nodes.push(json!({"translation": (-pivot).to_array(), "children":[child]}));
+        }
+    }
+    Ok(out)
 }
 
 fn read_node_t(node: &Value) -> [f64; 3] {

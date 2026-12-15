@@ -1,0 +1,33 @@
+[meta]
+name = "Curved section"
+units = "mm"
+
+[envelope]
+width = 100
+height = 100
+depth = 100
+
+[vars]
+loft = 2
+
+[[parts]]
+id = "body"
+# Nominal section depth includes both skins, rail curvature and rib relief.
+pos = [0,40,"loft / 2 - 3"]
+size = [60,80,"10 + loft"]
+material_class = "matte_polymer"
+
+[[build.forms]]
+target = "body"
+kind = "panel"
+[build.forms.params]
+rails = [
+  [[-30,0,0], [0,0,-3], [30,0,0]],
+  [[-30,80,0], [0,80,-5], [30,80,0]]
+]
+offsets = [[3,3],[3,3]]
+roll = [6,6,6]
+repeat = 30
+channels = 4
+relief = ["loft",0,0]
+resolution = [48,16]

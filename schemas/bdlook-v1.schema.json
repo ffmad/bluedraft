@@ -1,0 +1,19 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "BlueDraft presentation look v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version", "enabled", "gains"],
+  "properties": {
+    "version": { "const": 1 },
+    "enabled": { "type": "boolean" },
+    "gains": {
+      "type": "object",
+      "description": "Omitted effects use their Design Brain defaults. A zero gain disables one effect.",
+      "propertyNames": {
+        "enum": ["response", "daylight", "glaze", "foam", "nap", "metal", "timber", "stone", "vapor", "mist", "flakes", "scatter"]
+      },
+      "additionalProperties": { "type": "number", "minimum": 0, "maximum": 1 }
+    }
+  }
+}

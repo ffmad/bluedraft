@@ -111,6 +111,100 @@ impl PreflightReport {
     }
 }
 
+/// A measured dimension must be traceable to this capture. A width anchor
+/// only supports the root width and only when the solved value agrees.
+/// Raw depth returns do not prove a named part or a joint was measured.
+/// When a root `bluedraft.evidence.v1` ledger is also bound, vars/parts certified
+/// by authoritative non-capture evidence are accepted without relaxing unobserved,
+/// proxy, or damage-preservation gates.
+fn check_spatial(
+    review: &bluedraft_engine::spatial::Interpretation,
+    spec: &BlueprintSpec,
+    path: &Path,
+    prefix: &str,
+    certified_vars: Option<&BTreeSet<String>>,
+    certified_parts: Option<&BTreeSet<String>>,
+    report: &mut PreflightReport,
+) {
+    use bluedraft_engine::{
+        evidence::{canonical_part_target, canonical_var_target},
+        schema::{Provenance, VarInput},
+        spatial::Action,
+    };
+    let root = prefix.is_empty();
+    let width = if root && review.width_mm.is_some() {
+        solve_blueprint(spec)
+            .ok()
+            .and_then(|s| s.vars.get("W").copied())
+            .map(|v| v * spec.meta.units.to_mm())
+    } else {
+        None
+    };
+    for (key, var) in &spec.vars {
+        let ev_certified = certified_vars
+            .is_some_and(|set| set.contains(&canonical_var_target(prefix, key)));
+        if matches!(var,VarInput::Detailed(d) if d.provenance==Provenance::Measured)
+            && !ev_certified
+            && !(key == "W"
+                && width
+                    .zip(review.width_mm)
+                    .is_some_and(|(a, b)| (a - b).abs() <= 0.001))
+        {
+            report.error(
+                "spatial_measurement",
+                path,
+                format!("{key} is labelled MEASURED without matching evidence. Use INFERRED or provide the measured width."),
+            );
+        }
+    }
+    for part in &spec.parts {
+        let ev_certified = certified_parts
+            .is_some_and(|set| set.contains(&canonical_part_target(prefix, &part.id)));
+        if part.provenance == Provenance::Measured && !ev_certified {
+            report.error(
+                "spatial_measurement",
+                path,
+                format!("{} has no whole-part measurement in the capture", part.id),
+            );
+        }
+        if review.claims.iter().any(|c| {
+            c.action == Action::PreserveUnknown
+                && (c.target == part.id || c.target == review.subject)
+        }) && part.detail_level != DetailLevel::Proxy
+        {
+            report.error(
+                "spatial_unobserved",
+                path,
+                format!(
+                    "{} overlaps an unresolved region. Keep it as a proxy.",
+                    part.id
+                ),
+            );
+        }
+    }
+    if spec.layout.is_some()
+        && review
+            .claims
+            .iter()
+            .any(|c| c.action == Action::PreserveUnknown && c.target == review.subject)
+    {
+        report.error(
+            "spatial_unobserved",
+            path,
+            "The subject is a proxy. Detailed layout geometry is unsupported.",
+        );
+    }
+    if !spec.joints.is_empty() && review.observed_joints.is_empty() {
+        report.issue(
+            false,
+            "spatial_motion_inferred",
+            path,
+            None,
+            "No joint motion was verified. Any authored animation remains hypothetical.",
+        );
+    }
+}
+
 /// A read-only static check. Diagnostics are returned even when the root cannot parse.
 pub fn preflight(spec_path: &Path, opts: &BuildOptions) -> PreflightReport {
     let mut report = PreflightReport::new(opts.native_only);
@@ -137,6 +231,11 @@ pub(super) struct Recipe {
 
 #[derive(Default)]
 pub(super) struct Inputs {
+    interpretation: Option<bluedraft_engine::spatial::Interpretation>,
+    pub evidence: Option<bluedraft_engine::evidence::LoadedEvidence>,
+    pub reference_intent: Option<bluedraft_engine::evidence::LoadedReferenceIntent>,
+    scopes: Vec<bluedraft_engine::evidence::OwnedSpecScope>,
+    pub layout_bake: Option<serde_json::Value>,
     pub contracts: Option<RecursiveSolveReport>,
     pub root_glb: PathBuf,
     pub child_specs: BTreeSet<PathBuf>,
@@ -180,11 +279,24 @@ impl Inputs {
         let name = cfg.output_stem.as_deref().unwrap_or_else(|| stem(&path));
         let depth_tag = opts.max_depth.map(|v| format!("_L{v}")).unwrap_or_default();
         let out_stem = format!("{name}{depth_tag}");
-        let root = resolve_root_sculta(dir, name, &cfg);
-        let root_glb = root
-            .as_ref()
-            .map(|p| p.with_extension("glb"))
-            .unwrap_or_else(|| dir.join(format!("{name}_root.glb")));
+        let root = if spec.layout.is_some() {
+            Some(path.clone())
+        } else {
+            resolve_root_sculta(dir, name, &cfg)
+        };
+        let root_glb = if spec.layout.is_some() {
+            dir.join(format!("{name}.glb"))
+        } else {
+            root.as_ref()
+                .map(|p| p.with_extension("glb"))
+                .unwrap_or_else(|| dir.join(format!("{name}_root.glb")))
+        };
+        // A complete form set is its own source. A declared recipe or an
+        // existing rigid template takes precedence over blank materials.
+        let from_forms =
+            root.is_none() && !root_glb.exists() && bluedraft_engine::forms::standalone(&spec);
+        let root = if from_forms { Some(path.clone()) } else { root };
+        let root_glb = if from_forms { path.clone() } else { root_glb };
         let raw = dir.join(format!("{out_stem}_raw.glb"));
         let assembled = root.is_none() && !root_glb.is_file() && raw.is_file();
         let mut plan = Self {
@@ -193,6 +305,83 @@ impl Inputs {
             out_stem,
             ..Default::default()
         };
+        let adjacent = bluedraft_engine::spatial::project_report(&path);
+        if let Some(file) = opts.interpretation.as_ref().or(adjacent.as_ref()) {
+            match bluedraft_engine::spatial::load(file) {
+                Ok(review) => {
+                    for claim in &review.claims {
+                        if claim.blocking {
+                            report.error(
+                                "spatial_unresolved",
+                                file,
+                                format!("{} — {}", claim.id, claim.message),
+                            );
+                        }
+                        if claim.decision.as_ref().is_some_and(|d| {
+                            d.choice == bluedraft_engine::spatial::Choice::PreserveDamage
+                        }) {
+                            report.issue(
+                                false,
+                                "spatial_preserve_damage",
+                                file,
+                                None,
+                                format!("{} must retain damage. Compare the geometry against the source before sign-off.", claim.target),
+                            );
+                        }
+                    }
+                    plan.interpretation = Some(review);
+                }
+                Err(e) => report.error("invalid_interpretation", file, format!("{e:#}")),
+            }
+        }
+        if let Some(revision) = spec
+            .layout
+            .as_ref()
+            .and_then(|l| l.spatial_revision.as_deref())
+        {
+            if plan.interpretation.as_ref().map(|i| i.revision.as_str()) != Some(revision) {
+                report.error("spatial_binding",&path,"Missing or changed spatial evidence. Re-emit the layout against the current review.".to_string());
+            }
+        } else if plan.interpretation.as_ref().is_some_and(|i| {
+            !i.marks.is_empty()
+                || i.automatic
+                    .as_ref()
+                    .is_some_and(|o| o.assembly.is_some() || o.projection.is_some())
+        }) {
+            report.error(
+                "spatial_binding",
+                &path,
+                "A marked capture requires a bound layout. Run bluedraft spatial emit-layout."
+                    .to_string(),
+            );
+        }
+        match bluedraft_engine::evidence::load_adjacent_reference_intent(&path) {
+            Ok(opt) => plan.reference_intent = opt,
+            Err(e) => report.error(e.intent_code(), e.path(), e.message()),
+        }
+        match bluedraft_engine::evidence::load_bound_evidence(
+            &path,
+            &spec,
+            opts.evidence.as_deref(),
+        ) {
+            Ok(Some(ev)) => plan.evidence = Some(ev),
+            Ok(None) => {
+                if let Some(ri) = &plan.reference_intent {
+                    if ri.intent.objective.requires_evidence_binding() {
+                        report.error(
+                            "missing_evidence_binding",
+                            &path,
+                            format!(
+                                "Adjacent {} (objective: {:?}) requires root [meta].evidence binding (e.g. evidence = \"evidence.json\").",
+                                bluedraft_engine::evidence::REFERENCE_INTENT_FILE,
+                                ri.intent.objective.as_str()
+                            ),
+                        );
+                    }
+                }
+            }
+            Err(e) => report.error(e.code(), e.path(), e.message()),
+        }
         let source = root.unwrap_or_else(|| {
             if assembled {
                 raw
@@ -219,6 +408,63 @@ impl Inputs {
             assembled,
             report,
         );
+        let mut certified_vars: Option<BTreeSet<String>> = None;
+        let mut certified_parts: Option<BTreeSet<String>> = None;
+        if let Some(ev) = &plan.evidence {
+            let eval = bluedraft_engine::evidence::evaluate_evidence_with_intent(
+                ev,
+                &plan.scopes,
+                plan.interpretation.as_ref(),
+                plan.reference_intent.as_ref(),
+            );
+            for issue in &eval.blocking {
+                report.error(issue.code, &issue.path, issue.message.clone());
+            }
+            for warn in &eval.warnings {
+                report.issue(false, warn.code, &warn.path, None, warn.message.clone());
+            }
+            certified_vars = Some(eval.certified_vars);
+            certified_parts = Some(eval.certified_parts);
+        }
+        if let Some(review) = &plan.interpretation {
+            for scope in &plan.scopes {
+                check_spatial(
+                    review,
+                    &scope.spec,
+                    &scope.path,
+                    &scope.prefix,
+                    certified_vars.as_ref(),
+                    certified_parts.as_ref(),
+                    report,
+                );
+            }
+        }
+        if plan.evidence.is_none()
+            && plan.interpretation.is_none()
+            && plan
+                .reference_intent
+                .as_ref()
+                .is_none_or(|ri| !ri.intent.objective.requires_evidence_binding())
+            && spec.meta.evidence.is_none()
+            && opts.evidence.is_none()
+        {
+            for scope in &plan.scopes {
+                let (m_vars, m_parts) =
+                    bluedraft_engine::evidence::count_measured_items(&scope.spec);
+                if m_vars + m_parts > 0 {
+                    report.issue(
+                        false,
+                        "unbound_measured",
+                        &scope.path,
+                        None,
+                        format!(
+                            "Blueprint declares {} MEASURED variable(s) and {} MEASURED part(s) without a bound [meta].evidence file. Bind evidence = \"evidence.json\" to enforce machine-checked provenance.",
+                            m_vars, m_parts
+                        ),
+                    );
+                }
+            }
+        }
         if !plan.recipes.is_empty() && find_in_path("sculta").is_none() {
             report.issue(
                 opts.native_only,
@@ -269,8 +515,12 @@ impl Inputs {
             report.hook(ds, "Decals");
         }
         plan.bake_config = dir.join(cfg.bake_config.as_deref().unwrap_or("bake_config.json"));
-        if !opts.skip_bake && (cfg.bake_config.is_some() || plan.bake_config.exists()) {
-            if !plan.bake_config.is_file() {
+        if !opts.skip_bake
+            && (plan.layout_bake.is_some()
+                || cfg.bake_config.is_some()
+                || plan.bake_config.exists())
+        {
+            if plan.layout_bake.is_none() && !plan.bake_config.is_file() {
                 report.error(
                     "missing_config",
                     &plan.bake_config,
@@ -339,6 +589,30 @@ impl Inputs {
         assembled: bool,
         report: &mut PreflightReport,
     ) {
+        if assembled && bluedraft_engine::forms::enabled(spec) {
+            report.error("preassembled_forms",path,"Supply local geometry for editable forms. A flattened assembly cannot regenerate individual forms.");
+        }
+        if !stack.is_empty() && spec.meta.evidence.is_some() {
+            report.error(
+                "child_evidence_unsupported",
+                path,
+                "Only the root blueprint may bind [meta].evidence; record nested targets (e.g. 'child/part:id') in the root evidence file.",
+            );
+        }
+        let scope_prefix = if stack.is_empty() {
+            String::new()
+        } else {
+            id.to_owned()
+        };
+        if !self.scopes.iter().any(|s| s.prefix == scope_prefix) {
+            let solved_vars = solve_blueprint(spec).map(|s| s.vars).unwrap_or_default();
+            self.scopes.push(bluedraft_engine::evidence::OwnedSpecScope {
+                prefix: scope_prefix,
+                path: path.to_path_buf(),
+                spec: spec.clone(),
+                solved_vars,
+            });
+        }
         self.visits += 1;
         if self.visits > 4096 || stack.len() > 64 || stack.iter().any(|p| p == path) {
             report.error(
@@ -366,10 +640,21 @@ impl Inputs {
                 .iter()
                 .any(|g| g.blueprint == path && g.source == source)
             {
-                let recipe = source.extension().is_some_and(|x| x == "sculta");
+                let layout = source == path && spec.layout.is_some();
+                let forms_only =
+                    source == path && !layout && bluedraft_engine::forms::standalone(spec);
+                let recipe = layout || source.extension().is_some_and(|x| x == "sculta");
                 let mut input = GeometryInput {
                     blueprint: path.into(),
-                    kind: if recipe { "sculta" } else { "glb" },
+                    kind: if forms_only {
+                        "forms"
+                    } else if layout {
+                        "layout"
+                    } else if recipe {
+                        "sculta"
+                    } else {
+                        "glb"
+                    },
                     source: source.clone(),
                     libraries: vec![],
                     bindings: BTreeSet::new(),
@@ -403,10 +688,43 @@ impl Inputs {
                             "Two recipes target the same output.",
                         );
                     } else {
-                        match inspect_recipe(&mut input, spec, report) {
+                        let inspected = if layout {
+                            bluedraft_engine::layout::resolved(spec).map(|compiled| {
+                                if let Some(review) = &self.interpretation {
+                                    use bluedraft_engine::spatial::Action;
+                                    for claim in &review.claims {
+                                        let target = &claim.target;
+                                        if claim.action == Action::PreserveUnknown
+                                            && compiled.solids.iter().any(|solid| &solid.id == target || &solid.layer == target)
+                                        {
+                                            report.error(
+                                                "spatial_unobserved",
+                                                path,
+                                                format!("Layout solid or layer {target} has no observed surface."),
+                                            );
+                                        }
+                                    }
+                                }
+                                input.bindings = compiled.bindings;
+                                if stack.is_empty()
+                                    && spec
+                                        .build
+                                        .as_ref()
+                                        .and_then(|c| c.bake_config.as_ref())
+                                        .is_none()
+                                    && !dir.join("bake_config.json").exists()
+                                {
+                                    self.layout_bake = Some(compiled.bake);
+                                }
+                                (compiled.sculta, true)
+                            })
+                        } else {
+                            inspect_recipe(&mut input, spec, report)
+                        };
+                        match inspected {
                             Ok((text, generated)) => self.recipes.push(Recipe {
                                 key: format!("sculta:{id}"),
-                                path: source,
+                                path: source.clone(),
                                 output: out,
                                 source: text,
                                 generated,
@@ -416,6 +734,8 @@ impl Inputs {
                             Err(e) => report.error("invalid_recipe", &source, format!("{e:#}")),
                         }
                     }
+                } else if forms_only {
+                    // Validated below without opening the blueprint as a GLB.
                 } else if source.extension().is_none_or(|x| x != "glb") {
                     report.error(
                         "unsupported_operation",
@@ -425,7 +745,15 @@ impl Inputs {
                 } else {
                     check_glb(&source, report);
                     if !stack.is_empty() {
-                        self.child_glbs.insert(source);
+                        self.child_glbs.insert(source.clone());
+                    }
+                }
+                if bluedraft_engine::forms::enabled(spec) {
+                    let template =
+                        (!recipe && !forms_only && source.is_file()).then_some(source.as_path());
+                    match bluedraft_engine::forms::preflight(spec, template) {
+                        Ok(bindings) => input.bindings.extend(bindings),
+                        Err(err) => report.error("invalid_form", path, format!("{err:#}")),
                     }
                 }
                 report.geometry.push(input);
@@ -502,12 +830,19 @@ impl Inputs {
                 None
             } else if supplied.as_ref().is_some_and(|s| *s != shape) {
                 supplied
+            } else if sub.layout.is_some() {
+                Some(child.clone())
             } else if custom.is_some() {
                 custom
             } else if recipe.is_file() {
                 Some(recipe)
             } else if !shape.is_file() && child.with_extension("glb").is_file() {
                 Some(child.with_extension("glb"))
+            } else if !shape.exists()
+                && supplied.is_none()
+                && bluedraft_engine::forms::standalone(&sub)
+            {
+                Some(child.clone())
             } else {
                 Some(shape)
             };
@@ -690,7 +1025,7 @@ fn quoted_path(arg: &str) -> Option<&str> {
     rest.trim_start().starts_with([',', ')']).then_some(path)
 }
 
-fn native_baker(dir: &Path, program: &Path, project_override: bool) -> bool {
+pub(super) fn native_baker(dir: &Path, program: &Path, project_override: bool) -> bool {
     use std::io::Read;
     // Trust the user's configured toolchain, never a look-alike in the project.
     let expected = format!("bluedraft-baker{}", std::env::consts::EXE_SUFFIX);

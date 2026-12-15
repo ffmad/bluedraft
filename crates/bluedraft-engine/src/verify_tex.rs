@@ -39,6 +39,8 @@ pub struct MeshTexMetric {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TexVerifyReport {
     pub glb_path: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub glb_sha256: String,
     pub blueprint_name: String,
     pub units: String,
     pub total_tris: usize,
@@ -66,7 +68,7 @@ pub fn verify_textures(
     rule_overrides: &[MaterialRuleOverride],
 ) -> Result<TexVerifyReport> {
     let scale_from_m = 1.0 / solved.units.to_meters();
-    let (doc, buffers) = crate::gltf_input::open(glb_path)
+    let (doc, buffers, glb_sha256) = crate::gltf_input::verified_input(glb_path)
         .with_context(|| format!("failed to import glTF/GLB {:?}", glb_path))?;
     let meshes = meshes_from_scene(&doc, &buffers, scale_from_m);
     let images = crate::gltf_input::images(&doc, &buffers, glb_path)
@@ -288,9 +290,23 @@ pub fn verify_textures(
         let has_decal = mesh_has_decal(m, bp_part.map(|p| p.id.as_str()), &decal_targets);
         let is_ecad_sub = is_ecad_mesh_fn(m);
 
+        let is_alpha_card_atlas = gltf_mat
+            .map(|mat| mat.alpha_mode() == gltf::material::AlphaMode::Mask)
+            .unwrap_or(false)
+            && {
+                let nl = m.name.to_ascii_lowercase();
+                let ml = m.material_name.to_ascii_lowercase();
+                ["hair_card", "fur_card", "feather", "plumage", "foliage", "leaf", "frond"]
+                    .iter()
+                    .any(|k| nl.contains(k) || ml.contains(k))
+            };
+        let is_dedicated_optic = bp_part
+            .map(|p| p.role == crate::schema::PartRole::Optics)
+            .unwrap_or(false);
+
         if !is_ecad_sub {
             if let Some(td) = td_px_per_u {
-                if m.surface_area() > 0.0 {
+                if m.surface_area() > 0.0 && !is_alpha_card_atlas && !is_dedicated_optic {
                     td_values.push((m.name.clone(), td));
                 }
                 if let Some(min_td) = budget.min_texel_density_px_per_unit {
@@ -514,7 +530,7 @@ pub fn verify_textures(
                         category: "webgl2_transmission_haze".to_string(),
                         target: format!("{} ({:?})", m.name, part.material_class),
                         message: format!(
-                            "clear GlassOptic uses KHR_materials_transmission ({:.2} < 0.99) with baseColor luma {:.3}; Three.js WebGL2 blurs underlying artwork and mixes an opaque diffuse veil — use alphaMode=BLEND thin specular glass (alpha 0.05..0.12) for clear optical windows",
+                            "clear GlassOptic uses KHR_materials_transmission ({:.2} < 0.99) with baseColor luma {:.3}; partial transmission can blur underlying artwork and introduce a diffuse veil — use alphaMode=BLEND thin specular glass (alpha 0.05..0.12) for clear optical windows",
                             transmission_val, base_luma
                         ),
                         measured: Some(round3(transmission_val)),
@@ -527,7 +543,7 @@ pub fn verify_textures(
                         category: "webgl2_transmission_stack".to_string(),
                         target: format!("{} ({:?})", m.name, part.material_class),
                         message: format!(
-                            "clear GlassOptic uses KHR_materials_transmission alongside {} other transmissive meshes; Three.js WebGL2 single-pass transmission omits sibling transmissive parts behind the window — use alphaMode=BLEND thin specular glass",
+                            "clear GlassOptic uses KHR_materials_transmission alongside {} other transmissive meshes; single-pass transmission can omit sibling transmissive parts behind the window — use alphaMode=BLEND thin specular glass",
                             transmissive_mesh_count - 1
                         ),
                         measured: Some(transmissive_mesh_count as f64),
@@ -661,6 +677,7 @@ pub fn verify_textures(
 
     Ok(TexVerifyReport {
         glb_path: glb_path.display().to_string(),
+        glb_sha256,
         blueprint_name: solved.name.clone(),
         units: solved.units.label().to_string(),
         total_tris,
@@ -688,6 +705,38 @@ struct MatBounds {
     metal_min: f64,
     metal_max: f64,
     require_emissive: bool,
+}
+
+pub(crate) fn check_layout_finish(
+    class: MaterialClass,
+    rgb: [f64; 3],
+    metallic: f64,
+    roughness: f64,
+) -> Result<()> {
+    let bounds = material_bounds(class, "", "", "", &[]);
+    let [r, g, b] = rgb.map(|v| {
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    });
+    for (key, v, lo, hi) in [
+        (
+            "linear luminance",
+            0.2126 * r + 0.7152 * g + 0.0722 * b,
+            bounds.luma_min,
+            bounds.luma_max,
+        ),
+        ("metallic", metallic, bounds.metal_min, bounds.metal_max),
+        ("roughness", roughness, bounds.rough_min, bounds.rough_max),
+    ] {
+        anyhow::ensure!(
+            (lo..=hi).contains(&v),
+            "{class:?} {key} {v:.3} outside [{lo}, {hi}]"
+        );
+    }
+    Ok(())
 }
 
 fn material_bounds(

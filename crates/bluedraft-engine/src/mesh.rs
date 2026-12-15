@@ -123,13 +123,159 @@ impl Aabb {
     }
 }
 
-#[derive(Debug, Clone)]
+#[inline]
+fn floor_f32(v: f64) -> f32 {
+    if !v.is_finite() {
+        return v as f32;
+    }
+    let f = v as f32;
+    if (f as f64) > v {
+        f.next_down()
+    } else {
+        f
+    }
+}
+
+#[inline]
+fn ceil_f32(v: f64) -> f32 {
+    if !v.is_finite() {
+        return v as f32;
+    }
+    let f = v as f32;
+    if (f as f64) < v {
+        f.next_up()
+    } else {
+        f
+    }
+}
+
+/// Conservatively widened 24-byte `f32` bounding box for compact BVH nodes.
+/// Every `f64` point inside the source `Aabb` is guaranteed to lie inside `Aabb32`.
+#[derive(Debug, Clone, Copy)]
+#[repr(C)]
+pub struct Aabb32 {
+    pub min: [f32; 3],
+    pub max: [f32; 3],
+}
+
+impl Aabb32 {
+    #[inline]
+    pub fn from_aabb(b: &Aabb) -> Self {
+        Self {
+            min: [floor_f32(b.min[0]), floor_f32(b.min[1]), floor_f32(b.min[2])],
+            max: [ceil_f32(b.max[0]), ceil_f32(b.max[1]), ceil_f32(b.max[2])],
+        }
+    }
+
+    #[inline]
+    pub fn overlaps(&self, other: &Self) -> bool {
+        self.min[0] <= other.max[0]
+            && self.max[0] >= other.min[0]
+            && self.min[1] <= other.max[1]
+            && self.max[1] >= other.min[1]
+            && self.min[2] <= other.max[2]
+            && self.max[2] >= other.min[2]
+    }
+
+    #[inline]
+    pub fn overlaps_aabb(&self, other: &Aabb) -> bool {
+        (self.min[0] as f64) <= other.max[0]
+            && (self.max[0] as f64) >= other.min[0]
+            && (self.min[1] as f64) <= other.max[1]
+            && (self.max[1] as f64) >= other.min[1]
+            && (self.min[2] as f64) <= other.max[2]
+            && (self.max[2] as f64) >= other.min[2]
+    }
+
+    #[inline]
+    pub fn overlaps_expanded(&self, other: &Self, pad: f64) -> bool {
+        (self.min[0] as f64) - pad <= (other.max[0] as f64)
+            && (self.max[0] as f64) + pad >= (other.min[0] as f64)
+            && (self.min[1] as f64) - pad <= (other.max[1] as f64)
+            && (self.max[1] as f64) + pad >= (other.min[1] as f64)
+            && (self.min[2] as f64) - pad <= (other.max[2] as f64)
+            && (self.max[2] as f64) + pad >= (other.min[2] as f64)
+    }
+
+    #[inline]
+    pub fn dist_sq_to_aabb(&self, other: &Self) -> f64 {
+        let dx = ((self.min[0] as f64) - (other.max[0] as f64))
+            .max((other.min[0] as f64) - (self.max[0] as f64))
+            .max(0.0);
+        let dy = ((self.min[1] as f64) - (other.max[1] as f64))
+            .max((other.min[1] as f64) - (self.max[1] as f64))
+            .max(0.0);
+        let dz = ((self.min[2] as f64) - (other.max[2] as f64))
+            .max((other.min[2] as f64) - (self.max[2] as f64))
+            .max(0.0);
+        dx * dx + dy * dy + dz * dz
+    }
+
+    #[inline]
+    pub fn dist_sq_to_point(&self, p: DVec3) -> f64 {
+        let dx = ((self.min[0] as f64) - p.x)
+            .max(p.x - (self.max[0] as f64))
+            .max(0.0);
+        let dy = ((self.min[1] as f64) - p.y)
+            .max(p.y - (self.max[1] as f64))
+            .max(0.0);
+        let dz = ((self.min[2] as f64) - p.z)
+            .max(p.z - (self.max[2] as f64))
+            .max(0.0);
+        dx * dx + dy * dy + dz * dz
+    }
+
+    #[inline]
+    pub fn ray_intersects(&self, orig: DVec3, inv_dir: DVec3, t_max: f64) -> bool {
+        let mut tmin = 0.0_f64;
+        let mut tmax = t_max;
+        for axis in 0..3 {
+            let t1 = (self.min[axis] as f64 - orig[axis]) * inv_dir[axis];
+            let t2 = (self.max[axis] as f64 - orig[axis]) * inv_dir[axis];
+            tmin = tmin.max(t1.min(t2));
+            tmax = tmax.min(t1.max(t2));
+            if tmax < tmin {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// Compact 32-byte BVH node (2 nodes per 64-byte cache line; pre-order DFS layout).
+/// - Leaf (`tri_count > 0`): triangles live in `tri_indices[first..first + tri_count]`.
+/// - Internal (`tri_count == 0`): left child is `node_idx + 1`, right child is `first`.
+#[derive(Debug, Clone, Copy)]
+#[repr(C)]
 pub struct BvhNode {
-    pub aabb: Aabb,
-    pub left: usize,
-    pub right: usize,
-    pub tri_start: usize,
-    pub tri_count: usize,
+    pub aabb: Aabb32,
+    pub first: u32,
+    pub tri_count: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<BvhNode>() == 32);
+
+impl BvhNode {
+    #[inline]
+    pub fn is_leaf(&self) -> bool {
+        self.tri_count > 0
+    }
+
+    #[inline]
+    pub fn left_child(node_idx: usize) -> usize {
+        node_idx + 1
+    }
+
+    #[inline]
+    pub fn right_child(&self) -> usize {
+        self.first as usize
+    }
+
+    #[inline]
+    pub fn tri_range(&self) -> std::ops::Range<usize> {
+        let s = self.first as usize;
+        s..s + self.tri_count as usize
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -155,7 +301,7 @@ impl Bvh {
             })
             .collect();
 
-        let mut nodes = Vec::with_capacity(tris.len() * 2 + 1);
+        let mut nodes = Vec::with_capacity((tris.len() / 3).saturating_mul(2).max(1));
         if !tris.is_empty() {
             Self::build_node(&mut nodes, &mut tri_indices, &tri_aabbs, 0, tris.len());
         }
@@ -176,17 +322,14 @@ impl Bvh {
             cent_aabb.expand_point(tri_aabbs[ti].1);
         }
         let node_idx = nodes.len();
+        let count = end - start;
         nodes.push(BvhNode {
-            aabb,
-            left: 0,
-            right: 0,
-            tri_start: start,
-            tri_count: 0,
+            aabb: Aabb32::from_aabb(&aabb),
+            first: start as u32,
+            tri_count: if count <= 6 { count as u32 } else { 0 },
         });
 
-        let count = end - start;
         if count <= 6 {
-            nodes[node_idx].tri_count = count;
             return node_idx;
         }
 
@@ -207,9 +350,9 @@ impl Bvh {
         });
 
         let left = Self::build_node(nodes, tri_indices, tri_aabbs, start, mid);
+        debug_assert_eq!(left, node_idx + 1);
         let right = Self::build_node(nodes, tri_indices, tri_aabbs, mid, end);
-        nodes[node_idx].left = left;
-        nodes[node_idx].right = right;
+        nodes[node_idx].first = right as u32;
         node_idx
     }
 }
@@ -256,6 +399,114 @@ impl TriMesh {
             aabb,
             bvh,
         }
+    }
+
+    /// Create a TriMesh with an empty BVH (useful for throwaway topology checks).
+    pub fn without_bvh(
+        name: String,
+        node_name: String,
+        material_name: String,
+        material_index: Option<usize>,
+        verts: Vec<DVec3>,
+        normals: Vec<DVec3>,
+        uvs: Vec<DVec2>,
+        tris: Vec<[usize; 3]>,
+    ) -> Self {
+        let mut aabb = Aabb::empty();
+        for &v in &verts {
+            aabb.expand_point(v);
+        }
+        Self {
+            name,
+            node_name,
+            material_name,
+            material_index,
+            verts,
+            normals,
+            uvs,
+            tris,
+            aabb,
+            bvh: Bvh {
+                nodes: Vec::new(),
+                tri_indices: Vec::new(),
+            },
+        }
+    }
+
+    /// Uniformly scale vertices, AABB, and BVH node bounds in O(V + N) without rebuilding the BVH.
+    pub fn scaled(&self, factor: f64) -> Self {
+        if (factor - 1.0).abs() < 1e-12 {
+            return self.clone();
+        }
+        let verts: Vec<DVec3> = self.verts.iter().map(|&v| v * factor).collect();
+        let mut aabb = Aabb::empty();
+        for &v in &verts {
+            aabb.expand_point(v);
+        }
+        let nodes: Vec<BvhNode> = self
+            .bvh
+            .nodes
+            .iter()
+            .map(|n| {
+                let b = Aabb {
+                    min: [
+                        (n.aabb.min[0] as f64) * factor,
+                        (n.aabb.min[1] as f64) * factor,
+                        (n.aabb.min[2] as f64) * factor,
+                    ],
+                    max: [
+                        (n.aabb.max[0] as f64) * factor,
+                        (n.aabb.max[1] as f64) * factor,
+                        (n.aabb.max[2] as f64) * factor,
+                    ],
+                };
+                BvhNode {
+                    aabb: Aabb32::from_aabb(&b),
+                    first: n.first,
+                    tri_count: n.tri_count,
+                }
+            })
+            .collect();
+        Self {
+            name: self.name.clone(),
+            node_name: self.node_name.clone(),
+            material_name: self.material_name.clone(),
+            material_index: self.material_index,
+            verts,
+            normals: self.normals.clone(),
+            uvs: self.uvs.clone(),
+            tris: self.tris.clone(),
+            aabb,
+            bvh: Bvh {
+                nodes,
+                tri_indices: self.bvh.tri_indices.clone(),
+            },
+        }
+    }
+
+    /// Deterministic SHA-256 content fingerprint of world-space geometry (`verts`, `normals`, `tris`).
+    pub fn content_sha256(&self) -> String {
+        let mut h = crate::digest::Sha256::new();
+        h.update(b"trimesh-v1:");
+        h.update(&(self.verts.len() as u64).to_le_bytes());
+        for v in &self.verts {
+            h.update(&v.x.to_bits().to_le_bytes());
+            h.update(&v.y.to_bits().to_le_bytes());
+            h.update(&v.z.to_bits().to_le_bytes());
+        }
+        h.update(&(self.normals.len() as u64).to_le_bytes());
+        for n in &self.normals {
+            h.update(&n.x.to_bits().to_le_bytes());
+            h.update(&n.y.to_bits().to_le_bytes());
+            h.update(&n.z.to_bits().to_le_bytes());
+        }
+        h.update(&(self.tris.len() as u64).to_le_bytes());
+        for t in &self.tris {
+            h.update(&(t[0] as u64).to_le_bytes());
+            h.update(&(t[1] as u64).to_le_bytes());
+            h.update(&(t[2] as u64).to_le_bytes());
+        }
+        h.finish_hex()
     }
 
     pub fn transformed(&self, mat: DMat4) -> Self {
@@ -335,15 +586,18 @@ impl TriMesh {
 
         let mut best_t = t_max;
         let mut best_hit: Option<(f64, usize, DVec3)> = None;
-        let mut stack = vec![0usize];
+        let mut stack = [0usize; 64];
+        let mut sp = 1usize;
 
-        while let Some(ni) = stack.pop() {
+        while sp > 0 {
+            sp -= 1;
+            let ni = stack[sp];
             let node = &self.bvh.nodes[ni];
             if !node.aabb.ray_intersects(orig, inv_dir, best_t) {
                 continue;
             }
-            if node.tri_count > 0 {
-                for &ti in &self.bvh.tri_indices[node.tri_start..node.tri_start + node.tri_count] {
+            if node.is_leaf() {
+                for &ti in &self.bvh.tri_indices[node.tri_range()] {
                     let t_idx = self.tris[ti];
                     let v0 = self.verts[t_idx[0]];
                     let v1 = self.verts[t_idx[1]];
@@ -356,9 +610,10 @@ impl TriMesh {
                         }
                     }
                 }
-            } else {
-                stack.push(node.left);
-                stack.push(node.right);
+            } else if sp + 2 <= stack.len() {
+                stack[sp] = node.right_child();
+                stack[sp + 1] = BvhNode::left_child(ni);
+                sp += 2;
             }
         }
         best_hit
@@ -388,14 +643,17 @@ impl TriMesh {
             },
         );
         let mut hits = Vec::new();
-        let mut stack = vec![0usize];
-        while let Some(ni) = stack.pop() {
+        let mut stack = [0usize; 64];
+        let mut sp = 1usize;
+        while sp > 0 {
+            sp -= 1;
+            let ni = stack[sp];
             let node = &self.bvh.nodes[ni];
             if !node.aabb.ray_intersects(orig, inv_dir, f64::INFINITY) {
                 continue;
             }
-            if node.tri_count > 0 {
-                for &ti in &self.bvh.tri_indices[node.tri_start..node.tri_start + node.tri_count] {
+            if node.is_leaf() {
+                for &ti in &self.bvh.tri_indices[node.tri_range()] {
                     let t_idx = self.tris[ti];
                     if let Some(t) = ray_triangle(
                         orig,
@@ -409,9 +667,10 @@ impl TriMesh {
                         }
                     }
                 }
-            } else {
-                stack.push(node.left);
-                stack.push(node.right);
+            } else if sp + 2 <= stack.len() {
+                stack[sp] = node.right_child();
+                stack[sp + 1] = BvhNode::left_child(ni);
+                sp += 2;
             }
         }
         hits.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
@@ -435,15 +694,18 @@ impl TriMesh {
         let mut best_d2 = f64::INFINITY;
         let mut best_pt = DVec3::ZERO;
         let mut best_n = DVec3::Y;
-        let mut stack = vec![0usize];
+        let mut stack = [0usize; 64];
+        let mut sp = 1usize;
 
-        while let Some(ni) = stack.pop() {
+        while sp > 0 {
+            sp -= 1;
+            let ni = stack[sp];
             let node = &self.bvh.nodes[ni];
             if node.aabb.dist_sq_to_point(p) >= best_d2 {
                 continue;
             }
-            if node.tri_count > 0 {
-                for &ti in &self.bvh.tri_indices[node.tri_start..node.tri_start + node.tri_count] {
+            if node.is_leaf() {
+                for &ti in &self.bvh.tri_indices[node.tri_range()] {
                     let t_idx = self.tris[ti];
                     let v0 = self.verts[t_idx[0]];
                     let v1 = self.verts[t_idx[1]];
@@ -456,16 +718,19 @@ impl TriMesh {
                         best_n = (v1 - v0).cross(v2 - v0).normalize_or_zero();
                     }
                 }
-            } else {
-                let dl = self.bvh.nodes[node.left].aabb.dist_sq_to_point(p);
-                let dr = self.bvh.nodes[node.right].aabb.dist_sq_to_point(p);
+            } else if sp + 2 <= stack.len() {
+                let left = BvhNode::left_child(ni);
+                let right = node.right_child();
+                let dl = self.bvh.nodes[left].aabb.dist_sq_to_point(p);
+                let dr = self.bvh.nodes[right].aabb.dist_sq_to_point(p);
                 if dl < dr {
-                    stack.push(node.right);
-                    stack.push(node.left);
+                    stack[sp] = right;
+                    stack[sp + 1] = left;
                 } else {
-                    stack.push(node.left);
-                    stack.push(node.right);
+                    stack[sp] = left;
+                    stack[sp + 1] = right;
                 }
+                sp += 2;
             }
         }
         Some((best_d2.sqrt(), best_pt, best_n))
@@ -838,19 +1103,19 @@ pub fn meshes_collide(a: &TriMesh, b: &TriMesh, eps: f64) -> Option<DVec3> {
     if !a.aabb.overlaps(&b.aabb) {
         return None;
     }
-    let mut stack = vec![(0usize, 0usize)];
+    let mut stack = Vec::with_capacity(64);
+    stack.push((0usize, 0usize));
     while let Some((na, nb)) = stack.pop() {
         let node_a = &a.bvh.nodes[na];
         let node_b = &b.bvh.nodes[nb];
         if !node_a.aabb.overlaps(&node_b.aabb) {
             continue;
         }
-        if node_a.tri_count > 0 && node_b.tri_count > 0 {
-            for &ta in &a.bvh.tri_indices[node_a.tri_start..node_a.tri_start + node_a.tri_count] {
+        if node_a.is_leaf() && node_b.is_leaf() {
+            for &ta in &a.bvh.tri_indices[node_a.tri_range()] {
                 let ia = a.tris[ta];
                 let (a0, a1, a2) = (a.verts[ia[0]], a.verts[ia[1]], a.verts[ia[2]]);
-                for &tb in &b.bvh.tri_indices[node_b.tri_start..node_b.tri_start + node_b.tri_count]
-                {
+                for &tb in &b.bvh.tri_indices[node_b.tri_range()] {
                     let ib = b.tris[tb];
                     let (b0, b1, b2) = (b.verts[ib[0]], b.verts[ib[1]], b.verts[ib[2]]);
                     if let Some(hit) = triangles_intersect_strict(a0, a1, a2, b0, b1, b2, eps) {
@@ -858,17 +1123,21 @@ pub fn meshes_collide(a: &TriMesh, b: &TriMesh, eps: f64) -> Option<DVec3> {
                     }
                 }
             }
-        } else if node_a.tri_count > 0 {
-            stack.push((na, node_b.left));
-            stack.push((na, node_b.right));
-        } else if node_b.tri_count > 0 {
-            stack.push((node_a.left, nb));
-            stack.push((node_a.right, nb));
+        } else if node_a.is_leaf() {
+            stack.push((na, node_b.right_child()));
+            stack.push((na, BvhNode::left_child(nb)));
+        } else if node_b.is_leaf() {
+            stack.push((node_a.right_child(), nb));
+            stack.push((BvhNode::left_child(na), nb));
         } else {
-            stack.push((node_a.left, node_b.left));
-            stack.push((node_a.left, node_b.right));
-            stack.push((node_a.right, node_b.left));
-            stack.push((node_a.right, node_b.right));
+            let la = BvhNode::left_child(na);
+            let ra = node_a.right_child();
+            let lb = BvhNode::left_child(nb);
+            let rb = node_b.right_child();
+            stack.push((ra, rb));
+            stack.push((ra, lb));
+            stack.push((la, rb));
+            stack.push((la, lb));
         }
     }
     None
@@ -887,19 +1156,19 @@ pub fn meshes_min_distance(a: &TriMesh, b: &TriMesh, max_query_dist: f64) -> f64
     if meshes_collide(a, b, 1e-4).is_some() {
         return 0.0;
     }
-    let mut stack = vec![(0usize, 0usize)];
+    let mut stack = Vec::with_capacity(64);
+    stack.push((0usize, 0usize));
     while let Some((na, nb)) = stack.pop() {
         let node_a = &a.bvh.nodes[na];
         let node_b = &b.bvh.nodes[nb];
         if node_a.aabb.dist_sq_to_aabb(&node_b.aabb) >= best_d2 {
             continue;
         }
-        if node_a.tri_count > 0 && node_b.tri_count > 0 {
-            for &ta in &a.bvh.tri_indices[node_a.tri_start..node_a.tri_start + node_a.tri_count] {
+        if node_a.is_leaf() && node_b.is_leaf() {
+            for &ta in &a.bvh.tri_indices[node_a.tri_range()] {
                 let ia = a.tris[ta];
                 let va = [a.verts[ia[0]], a.verts[ia[1]], a.verts[ia[2]]];
-                for &tb in &b.bvh.tri_indices[node_b.tri_start..node_b.tri_start + node_b.tri_count]
-                {
+                for &tb in &b.bvh.tri_indices[node_b.tri_range()] {
                     let ib = b.tris[tb];
                     let vb = [b.verts[ib[0]], b.verts[ib[1]], b.verts[ib[2]]];
                     let d2 = tri_tri_dist_sq(va, vb);
@@ -911,19 +1180,18 @@ pub fn meshes_min_distance(a: &TriMesh, b: &TriMesh, max_query_dist: f64) -> f64
                     }
                 }
             }
-        } else if node_a.tri_count > 0 {
-            stack.push((na, node_b.left));
-            stack.push((na, node_b.right));
-        } else if node_b.tri_count > 0 {
-            stack.push((node_a.left, nb));
-            stack.push((node_a.right, nb));
+        } else if node_a.is_leaf() {
+            stack.push((na, node_b.right_child()));
+            stack.push((na, BvhNode::left_child(nb)));
+        } else if node_b.is_leaf() {
+            stack.push((node_a.right_child(), nb));
+            stack.push((BvhNode::left_child(na), nb));
         } else {
-            let pairs = [
-                (node_a.left, node_b.left),
-                (node_a.left, node_b.right),
-                (node_a.right, node_b.left),
-                (node_a.right, node_b.right),
-            ];
+            let la = BvhNode::left_child(na);
+            let ra = node_a.right_child();
+            let lb = BvhNode::left_child(nb);
+            let rb = node_b.right_child();
+            let pairs = [(la, lb), (la, rb), (ra, lb), (ra, rb)];
             for p in pairs {
                 if a.bvh.nodes[p.0]
                     .aabb
@@ -1006,15 +1274,16 @@ pub fn coplanar_zfight_area(a: &TriMesh, b: &TriMesh, plane_tol: f64) -> f64 {
         return 0.0;
     }
     let mut total_area = 0.0;
-    let mut stack = vec![(0usize, 0usize)];
+    let mut stack = Vec::with_capacity(64);
+    stack.push((0usize, 0usize));
     while let Some((na, nb)) = stack.pop() {
         let node_a = &a.bvh.nodes[na];
         let node_b = &b.bvh.nodes[nb];
-        if !node_a.aabb.expanded_by(plane_tol).overlaps(&node_b.aabb) {
+        if !node_a.aabb.overlaps_expanded(&node_b.aabb, plane_tol) {
             continue;
         }
-        if node_a.tri_count > 0 && node_b.tri_count > 0 {
-            for &ta in &a.bvh.tri_indices[node_a.tri_start..node_a.tri_start + node_a.tri_count] {
+        if node_a.is_leaf() && node_b.is_leaf() {
+            for &ta in &a.bvh.tri_indices[node_a.tri_range()] {
                 let ia = a.tris[ta];
                 let (a0, a1, a2) = (a.verts[ia[0]], a.verts[ia[1]], a.verts[ia[2]]);
                 let na_vec = (a1 - a0).cross(a2 - a0);
@@ -1023,8 +1292,7 @@ pub fn coplanar_zfight_area(a: &TriMesh, b: &TriMesh, plane_tol: f64) -> f64 {
                     continue;
                 }
                 let n_a = na_vec / na_len;
-                for &tb in &b.bvh.tri_indices[node_b.tri_start..node_b.tri_start + node_b.tri_count]
-                {
+                for &tb in &b.bvh.tri_indices[node_b.tri_range()] {
                     let ib = b.tris[tb];
                     let (b0, b1, b2) = (b.verts[ib[0]], b.verts[ib[1]], b.verts[ib[2]]);
                     let nb_vec = (b1 - b0).cross(b2 - b0);
@@ -1046,17 +1314,21 @@ pub fn coplanar_zfight_area(a: &TriMesh, b: &TriMesh, plane_tol: f64) -> f64 {
                     }
                 }
             }
-        } else if node_a.tri_count > 0 {
-            stack.push((na, node_b.left));
-            stack.push((na, node_b.right));
-        } else if node_b.tri_count > 0 {
-            stack.push((node_a.left, nb));
-            stack.push((node_a.right, nb));
+        } else if node_a.is_leaf() {
+            stack.push((na, node_b.right_child()));
+            stack.push((na, BvhNode::left_child(nb)));
+        } else if node_b.is_leaf() {
+            stack.push((node_a.right_child(), nb));
+            stack.push((BvhNode::left_child(na), nb));
         } else {
-            stack.push((node_a.left, node_b.left));
-            stack.push((node_a.left, node_b.right));
-            stack.push((node_a.right, node_b.left));
-            stack.push((node_a.right, node_b.right));
+            let la = BvhNode::left_child(na);
+            let ra = node_a.right_child();
+            let lb = BvhNode::left_child(nb);
+            let rb = node_b.right_child();
+            stack.push((ra, rb));
+            stack.push((ra, lb));
+            stack.push((la, rb));
+            stack.push((la, lb));
         }
     }
     total_area
@@ -1173,6 +1445,43 @@ pub fn extract_z_stations(meshes: &[TriMesh], num_slices: usize) -> Vec<[f64; 4]
     stations
 }
 
+/// Pre-parsed glTF/GLB scene shared across `verify_geo`, `dfm`, and `verify_mech`
+/// so a build pipeline decodes the binary and builds BVHs once instead of 3 times.
+pub struct LoadedGlbScene {
+    pub glb_path: String,
+    pub glb_sha256: String,
+    pub scale_from_m: f64,
+    pub meshes: Vec<TriMesh>,
+    pub doc: gltf::Document,
+    pub buffers: Vec<gltf::buffer::Data>,
+}
+
+impl LoadedGlbScene {
+    /// Load and parse a GLB/glTF once into `scale_from_m` units (`1000.0` for `mm`, `1.0` for `m`).
+    pub fn load(path: &Path, scale_from_m: f64) -> Result<Self> {
+        let (doc, buffers, glb_sha256) = crate::gltf_input::verified_input(path)?;
+        let meshes = meshes_from_scene(&doc, &buffers, scale_from_m);
+        Ok(Self {
+            glb_path: path.display().to_string(),
+            glb_sha256,
+            scale_from_m,
+            meshes,
+            doc,
+            buffers,
+        })
+    }
+
+    /// Return meshes scaled into `target_scale_from_m` without re-parsing or rebuilding BVHs.
+    pub fn meshes_at_scale(&self, target_scale_from_m: f64) -> std::borrow::Cow<'_, [TriMesh]> {
+        let ratio = target_scale_from_m / self.scale_from_m;
+        if (ratio - 1.0).abs() < 1e-12 {
+            std::borrow::Cow::Borrowed(&self.meshes)
+        } else {
+            std::borrow::Cow::Owned(self.meshes.iter().map(|m| m.scaled(ratio)).collect())
+        }
+    }
+}
+
 /// Load all meshes from a `.glb` / `.gltf` file, scaled from glTF meters into blueprint units
 /// (`scale_from_meters`, e.g. `1000.0` for `mm`, `1.0` for `m`).
 pub fn load_glb_meshes(path: &Path, scale_from_meters: f64) -> Result<Vec<TriMesh>> {
@@ -1186,17 +1495,34 @@ pub(crate) fn meshes_from_scene(
     buffers: &[gltf::buffer::Data],
     scale_from_meters: f64,
 ) -> Vec<TriMesh> {
+    meshes_from_scene_inner(doc, buffers, scale_from_meters, true)
+}
+
+pub(crate) fn meshes_from_scene_without_bvh(
+    doc: &gltf::Document,
+    buffers: &[gltf::buffer::Data],
+    scale_from_meters: f64,
+) -> Vec<TriMesh> {
+    meshes_from_scene_inner(doc, buffers, scale_from_meters, false)
+}
+
+fn meshes_from_scene_inner(
+    doc: &gltf::Document,
+    buffers: &[gltf::buffer::Data],
+    scale_from_meters: f64,
+    build_bvh: bool,
+) -> Vec<TriMesh> {
     let mut out = Vec::new();
     let root_scale = DMat4::from_scale(DVec3::splat(scale_from_meters));
 
     for scene in doc.scenes() {
         for node in scene.nodes() {
-            collect_gltf_node(&node, root_scale, buffers, &mut out);
+            collect_gltf_node(&node, root_scale, buffers, build_bvh, &mut out);
         }
     }
     if out.is_empty() {
         for node in doc.nodes() {
-            collect_gltf_node(&node, root_scale, buffers, &mut out);
+            collect_gltf_node(&node, root_scale, buffers, build_bvh, &mut out);
         }
     }
     out
@@ -1206,6 +1532,7 @@ fn collect_gltf_node(
     node: &gltf::Node,
     parent_xf: DMat4,
     buffers: &[gltf::buffer::Data],
+    build_bvh: bool,
     out: &mut Vec<TriMesh>,
 ) {
     let local_m = match node.transform() {
@@ -1307,21 +1634,34 @@ fn collect_gltf_node(
             } else {
                 node_name.clone()
             };
-            out.push(TriMesh::new(
-                mesh_label,
-                node_name.clone(),
-                mat_name,
-                mat.index(),
-                verts,
-                normals,
-                uvs,
-                tris,
-            ));
+            out.push(if build_bvh {
+                TriMesh::new(
+                    mesh_label,
+                    node_name.clone(),
+                    mat_name,
+                    mat.index(),
+                    verts,
+                    normals,
+                    uvs,
+                    tris,
+                )
+            } else {
+                TriMesh::without_bvh(
+                    mesh_label,
+                    node_name.clone(),
+                    mat_name,
+                    mat.index(),
+                    verts,
+                    normals,
+                    uvs,
+                    tris,
+                )
+            });
         }
     }
 
     for child in node.children() {
-        collect_gltf_node(&child, world_xf, buffers, out);
+        collect_gltf_node(&child, world_xf, buffers, build_bvh, out);
     }
 }
 

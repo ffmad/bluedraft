@@ -90,18 +90,21 @@ checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
 
 [[package]]
 name = "bluedraft-cli"
-version = "0.10.1"
+version = "0.10.2"
 dependencies = [
  "anyhow",
  "bluedraft-core",
+ "bluedraft-environment",
  "clap",
+ "image",
+ "serde",
  "serde_json",
  "toml",
 ]
 
 [[package]]
 name = "bluedraft-core"
-version = "0.10.1"
+version = "0.10.2"
 dependencies = [
  "anyhow",
  "bluedraft-engine",
@@ -116,10 +119,11 @@ dependencies = [
 
 [[package]]
 name = "bluedraft-engine"
-version = "0.10.1"
+version = "0.10.2"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
+ "bluedraft-spatial",
  "glam",
  "gltf",
  "gltf-json",
@@ -130,19 +134,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "bluedraft-environment"
+version = "0.10.2"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "bluedraft-mcp"
-version = "0.10.1"
+version = "0.10.2"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
  "bluedraft-core",
+ "image",
  "serde_json",
  "toml",
 ]
 
 [[package]]
 name = "bluedraft-pipeline"
-version = "0.10.1"
+version = "0.10.2"
 dependencies = [
  "anyhow",
  "bluedraft-engine",
@@ -152,11 +165,12 @@ dependencies = [
  "image",
  "serde",
  "serde_json",
+ "toml",
 ]
 
 [[package]]
 name = "bluedraft-project"
-version = "0.10.1"
+version = "0.10.2"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -168,8 +182,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "bluedraft-spatial"
+version = "0.10.2"
+dependencies = [
+ "anyhow",
+ "bluedraft-toolchain",
+ "glam",
+ "image",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "bluedraft-toolchain"
-version = "0.10.1"
+version = "0.10.2"
 
 [[package]]
 name = "bytemuck"

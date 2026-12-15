@@ -1,9 +1,10 @@
 use crate::mesh::{
     coplanar_zfight_area, glob_matches, load_glb_meshes, meshes_collide, meshes_min_distance, Aabb,
-    TriMesh, UnionFind,
+    LoadedGlbScene, TriMesh, UnionFind,
 };
 use crate::schema::PartRole;
 use crate::solve::SolvedBlueprint;
+use crate::verify_cache::{CachedMeshGeo, CachedSweepHit, VerifyMeshCache};
 use anyhow::Result;
 use glam::DVec3;
 use serde::{Deserialize, Serialize};
@@ -44,11 +45,15 @@ pub struct SweepMeshCheck {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GeoVerifyReport {
     pub glb_path: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub glb_sha256: String,
     pub blueprint_name: String,
     pub units: String,
     pub mesh_count: usize,
     pub total_tris: usize,
     pub watertight_meshes: usize,
+    #[serde(default)]
+    pub thin_organic_meshes: usize,
     pub non_watertight_meshes: Vec<String>,
     pub layer_connectivity: Vec<LayerConnectivity>,
     pub zfight_total_area: f64,
@@ -56,10 +61,18 @@ pub struct GeoVerifyReport {
     pub parting_gap_measured: Option<f64>,
     pub exterior_sharp_edge_ratio: f64,
     pub blueprint_drift_max: f64,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub rig_joints: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub morph_target_count: usize,
     pub p0_count: usize,
     pub p1_count: usize,
     pub passed: bool,
     pub defects: Vec<GeoDefect>,
+}
+
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
 }
 
 /// Run strict geometry, connectivity, Z-fighting, swept-kinematics, craftsmanship, and blueprint-drift
@@ -72,11 +85,36 @@ pub fn verify_geometry(
     sweep_steps: usize,
 ) -> Result<GeoVerifyReport> {
     let scale_from_m = 1.0 / solved.units.to_meters();
-    let meshes = load_glb_meshes(glb_path, scale_from_m)?;
+    let scene = LoadedGlbScene::load(glb_path, scale_from_m)?;
+    verify_geometry_scene(&scene, solved, partner_glbs, touch_tol, sweep_steps, None)
+}
+
+/// In-memory entrypoint sharing an already-parsed `LoadedGlbScene` (+ BVHs) and an optional
+/// content-addressed per-mesh verification cache.
+pub fn verify_geometry_scene(
+    scene: &LoadedGlbScene,
+    solved: &SolvedBlueprint,
+    partner_glbs: &[&Path],
+    touch_tol: Option<f64>,
+    sweep_steps: usize,
+    mut cache: Option<&mut VerifyMeshCache>,
+) -> Result<GeoVerifyReport> {
+    let scale_from_m = 1.0 / solved.units.to_meters();
+    let owned_meshes = scene.meshes_at_scale(scale_from_m);
+    let meshes: &[TriMesh] = owned_meshes.as_ref();
+    let doc = &scene.doc;
+    let buffers = &scene.buffers;
+    let glb_sha256 = scene.glb_sha256.clone();
     let total_tris: usize = meshes.iter().map(|m| m.tris.len()).sum();
+    let mesh_hashes: Vec<String> = if cache.is_some() {
+        meshes.iter().map(TriMesh::content_sha256).collect()
+    } else {
+        Vec::new()
+    };
 
     let mut defects = Vec::new();
     let mut watertight_meshes = 0usize;
+    let mut thin_organic_meshes = 0usize;
     let mut non_watertight_meshes = Vec::new();
     let mut ext_sharp_sum = 0.0;
     let mut ext_sharp_n = 0usize;
@@ -130,7 +168,7 @@ pub fn verify_geometry(
                     merged_tris.push([t[0] + off, t[1] + off, t[2] + off]);
                 }
             }
-            let tmp = crate::mesh::TriMesh::new(
+            let tmp = crate::mesh::TriMesh::without_bvh(
                 nname.clone(),
                 nname.clone(),
                 "merged".to_string(),
@@ -149,15 +187,64 @@ pub fn verify_geometry(
         }
     }
 
-    // 1. Watertightness & Manifold & Craftsmanship Sharp-Edge Ratio
+    let is_organic_cat = matches!(
+        solved.category.to_ascii_lowercase().as_str(),
+        "creature" | "character" | "living" | "botanical"
+    );
+    let is_organic_thin_layer = |m: &crate::mesh::TriMesh| -> bool {
+        let nl = m.name.to_ascii_lowercase();
+        let ml = m.material_name.to_ascii_lowercase();
+        const KEYS: &[&str] = &[
+            "fur_shell",
+            "furshell",
+            "hair_card",
+            "hair_shell",
+            "feather",
+            "plumage",
+            "wing_card",
+            "tail_card",
+            "fin",
+            "crest",
+            "eyelid",
+            "whisker",
+            "leaf",
+            "leaves",
+            "frond",
+            "petal",
+            "foliage",
+        ];
+        KEYS.iter().any(|k| nl.contains(k) || ml.contains(k))
+    };
+
+    // 1. Watertightness & Manifold & Reversed-Winding & Craftsmanship Sharp-Edge Ratio
     for (mi, m) in meshes.iter().enumerate() {
-        let st = m.topology_stats();
+        let cached_geo = if let Some(c) = cache.as_deref_mut() {
+            let key = &mesh_hashes[mi];
+            if let Some(hit) = c.mesh_geo.get(key) {
+                c.hits += 1;
+                hit.clone()
+            } else {
+                c.misses += 1;
+                let computed = compute_mesh_geo_receipt(m);
+                c.mesh_geo.insert(key.clone(), computed.clone());
+                computed
+            }
+        } else {
+            compute_mesh_geo_receipt(m)
+        };
+        let st = &cached_geo.topo;
         let group_ok = node_group_watertight
             .get(&m.node_name)
             .copied()
             .unwrap_or(false);
+        let thin_organic_ok = is_organic_cat
+            && is_organic_thin_layer(m)
+            && st.non_manifold_edges == 0
+            && st.nan_verts == 0;
         if st.watertight || group_ok {
             watertight_meshes += 1;
+        } else if thin_organic_ok {
+            thin_organic_meshes += 1;
         } else {
             non_watertight_meshes.push(m.name.clone());
             defects.push(GeoDefect {
@@ -169,6 +256,23 @@ pub fn verify_geometry(
                     st.boundary_edges, st.non_manifold_edges, st.nan_verts
                 ),
                 value: Some((st.boundary_edges + st.non_manifold_edges) as f64),
+                location: None,
+            });
+        }
+        if cached_geo.valid_tris > 0
+            && (cached_geo.reversed_tris as f64 / cached_geo.valid_tris as f64) > 0.05
+        {
+            defects.push(GeoDefect {
+                severity: "P0".to_string(),
+                category: "reversed_winding".to_string(),
+                part: m.name.clone(),
+                message: format!(
+                    "{}/{} triangles ({:.1}%) have geometric winding opposite to vertex normals",
+                    cached_geo.reversed_tris,
+                    cached_geo.valid_tris,
+                    (cached_geo.reversed_tris as f64 / cached_geo.valid_tris as f64) * 100.0
+                ),
+                value: Some(cached_geo.reversed_tris as f64),
                 location: None,
             });
         }
@@ -229,6 +333,7 @@ pub fn verify_geometry(
             continue;
         }
         let mut uf = UnionFind::new(idxs.len());
+        let tol_bits = tol.to_bits();
         for a in 0..idxs.len() {
             for b in (a + 1)..idxs.len() {
                 let ma = &meshes[idxs[a]];
@@ -236,8 +341,25 @@ pub fn verify_geometry(
                 if !ma.aabb.expanded_by(tol).overlaps(&mb.aabb) {
                     continue;
                 }
-                let d = meshes_min_distance(ma, mb, tol + 1e-3);
-                if d <= tol {
+                let touches = if let Some(c) = cache.as_deref_mut() {
+                    let key = VerifyMeshCache::canonical_pair_key(
+                        &mesh_hashes[idxs[a]],
+                        &mesh_hashes[idxs[b]],
+                        tol_bits,
+                    );
+                    if let Some(&hit) = c.cc_touch.get(&key) {
+                        c.hits += 1;
+                        hit
+                    } else {
+                        c.misses += 1;
+                        let val = meshes_min_distance(ma, mb, tol + 1e-3) <= tol;
+                        c.cc_touch.insert(key, val);
+                        val
+                    }
+                } else {
+                    meshes_min_distance(ma, mb, tol + 1e-3) <= tol
+                };
+                if touches {
                     uf.union(a, b);
                 }
             }
@@ -275,7 +397,7 @@ pub fn verify_geometry(
     }
 
     // 3. Coplanar Multi-Material Z-Fighting Detector
-    let plane_tol = match solved.units {
+    let plane_tol: f64 = match solved.units {
         crate::schema::Units::Mm => 0.02,
         crate::schema::Units::Cm => 0.002,
         crate::schema::Units::M => 0.0005,
@@ -286,6 +408,7 @@ pub fn verify_geometry(
         crate::schema::Units::M => 0.0001, // 1 cm^2
     };
     let mut zfight_total_area = 0.0;
+    let plane_tol_bits = plane_tol.to_bits();
     for a in 0..meshes.len() {
         for b in (a + 1)..meshes.len() {
             if meshes[a].material_name == meshes[b].material_name
@@ -293,7 +416,32 @@ pub fn verify_geometry(
             {
                 continue;
             }
-            let area = coplanar_zfight_area(&meshes[a], &meshes[b], plane_tol);
+            if is_organic_cat
+                && (is_organic_thin_layer(&meshes[a]) || is_organic_thin_layer(&meshes[b]))
+            {
+                continue;
+            }
+            if !meshes[a].aabb.expanded_by(plane_tol).overlaps(&meshes[b].aabb) {
+                continue;
+            }
+            let area = if let Some(c) = cache.as_deref_mut() {
+                let key = VerifyMeshCache::canonical_pair_key(
+                    &mesh_hashes[a],
+                    &mesh_hashes[b],
+                    plane_tol_bits,
+                );
+                if let Some(&hit) = c.zfight_area.get(&key) {
+                    c.hits += 1;
+                    hit
+                } else {
+                    c.misses += 1;
+                    let val = coplanar_zfight_area(&meshes[a], &meshes[b], plane_tol);
+                    c.zfight_area.insert(key, val);
+                    val
+                }
+            } else {
+                coplanar_zfight_area(&meshes[a], &meshes[b], plane_tol)
+            };
             if area > area_fail_tol {
                 zfight_total_area += area;
                 defects.push(GeoDefect {
@@ -357,7 +505,7 @@ pub fn verify_geometry(
 
     // 5. Continuous Swept-Motion Real-Mesh Collision Check
     let mut sweep_checks = Vec::new();
-    let collide_eps = match solved.units {
+    let collide_eps: f64 = match solved.units {
         crate::schema::Units::Mm => 0.06,
         crate::schema::Units::Cm => 0.006,
         crate::schema::Units::M => 0.0015,
@@ -394,9 +542,10 @@ pub fn verify_geometry(
         let mut first_pair = None;
         let mut first_pt = None;
 
-        'sweep: for s in 0..=steps {
+        // Precompute step transforms once per joint.
+        let mut step_xfs: Vec<(f64, glam::DMat4)> = Vec::with_capacity(steps + 1);
+        for s in 0..=steps {
             let val = j.range[0] + (j.range[1] - j.range[0]) * (s as f64 / steps as f64);
-            // Compose ancestor `parent_joint` transforms cleanly (evaluate gated parent at gate_min/open when gated, else rest)
             let mut xf = j.transform_at(val);
             let mut cur_parent = j.parent_joint.as_deref();
             let mut guard = 0usize;
@@ -422,14 +571,104 @@ pub fn verify_geometry(
                     break;
                 }
             }
-            for &mi in &moving_idxs {
-                let moved = meshes[mi].transformed(xf);
-                for &oi in &obs_idxs {
-                    if let Some(hit) = meshes_collide(&moved, &meshes[oi], collide_eps) {
-                        first_state = Some(round3(val));
-                        first_pair = Some(format!("{} vs {}", meshes[mi].name, meshes[oi].name));
-                        first_pt = Some([round3(hit.x), round3(hit.y), round3(hit.z)]);
-                        break 'sweep;
+            step_xfs.push((val, xf));
+        }
+
+        if let Some(c) = cache.as_deref_mut() {
+            let mut kh = crate::digest::Sha256::new();
+            kh.update(b"sweep-kin-v1:");
+            kh.update(&(steps as u64).to_le_bytes());
+            kh.update(&collide_eps.to_bits().to_le_bytes());
+            for (val, xf) in &step_xfs {
+                kh.update(&val.to_bits().to_le_bytes());
+                for f in xf.to_cols_array() {
+                    kh.update(&f.to_bits().to_le_bytes());
+                }
+            }
+            let kin_hash = kh.finish_hex();
+
+            let mut best: Option<(usize, usize, usize, f64, [f64; 3])> = None;
+            let mut dirty_pairs_by_moving: Vec<(usize, usize, Vec<(usize, usize, String)>)> =
+                Vec::new();
+
+            for (mi_pos, &mi) in moving_idxs.iter().enumerate() {
+                let mut uncached_obs = Vec::new();
+                for (oi_pos, &oi) in obs_idxs.iter().enumerate() {
+                    let pkey = VerifyMeshCache::ordered_pair_key(
+                        &mesh_hashes[mi],
+                        &mesh_hashes[oi],
+                        &kin_hash,
+                    );
+                    if let Some(cached_hit) = c.sweep_pair.get(&pkey) {
+                        c.hits += 1;
+                        if let Some(h) = cached_hit {
+                            let cand = (h.step_idx, mi_pos, oi_pos, h.state, h.point);
+                            if best.map(|b| (cand.0, cand.1, cand.2) < (b.0, b.1, b.2)).unwrap_or(true) {
+                                best = Some(cand);
+                            }
+                        }
+                    } else {
+                        c.misses += 1;
+                        uncached_obs.push((oi_pos, oi, pkey));
+                    }
+                }
+                if !uncached_obs.is_empty() {
+                    dirty_pairs_by_moving.push((mi_pos, mi, uncached_obs));
+                }
+            }
+
+            for (mi_pos, mi, uncached_obs) in dirty_pairs_by_moving {
+                let mut pair_hits: Vec<Option<CachedSweepHit>> = vec![None; uncached_obs.len()];
+                let mut remaining = uncached_obs.len();
+                for (s, &(val, xf)) in step_xfs.iter().enumerate() {
+                    if remaining == 0 {
+                        break;
+                    }
+                    let moved = meshes[mi].transformed(xf);
+                    for (slot, &(oi_pos, oi, _)) in uncached_obs.iter().enumerate() {
+                        if pair_hits[slot].is_some() {
+                            continue;
+                        }
+                        if let Some(hit) = meshes_collide(&moved, &meshes[oi], collide_eps) {
+                            let pt = [round3(hit.x), round3(hit.y), round3(hit.z)];
+                            let st = round3(val);
+                            pair_hits[slot] = Some(CachedSweepHit {
+                                step_idx: s,
+                                state: st,
+                                point: pt,
+                            });
+                            remaining -= 1;
+                            let cand = (s, mi_pos, oi_pos, st, pt);
+                            if best.map(|b| (cand.0, cand.1, cand.2) < (b.0, b.1, b.2)).unwrap_or(true) {
+                                best = Some(cand);
+                            }
+                        }
+                    }
+                }
+                for ((_, _, pkey), hit) in uncached_obs.into_iter().zip(pair_hits) {
+                    c.sweep_pair.insert(pkey, hit);
+                }
+            }
+
+            if let Some((_, mi_pos, oi_pos, st, pt)) = best {
+                first_state = Some(st);
+                first_pair = Some(format!(
+                    "{} vs {}",
+                    meshes[moving_idxs[mi_pos]].name, meshes[obs_idxs[oi_pos]].name
+                ));
+                first_pt = Some(pt);
+            }
+        } else {
+            'sweep: for &(val, xf) in &step_xfs {
+                for &mi in &moving_idxs {
+                    let moved = meshes[mi].transformed(xf);
+                    for &oi in &obs_idxs {
+                        if let Some(hit) = meshes_collide(&moved, &meshes[oi], collide_eps) {
+                            first_state = Some(round3(val));
+                            first_pair = Some(format!("{} vs {}", meshes[mi].name, meshes[oi].name));
+                            first_pt = Some([round3(hit.x), round3(hit.y), round3(hit.z)]);
+                            break 'sweep;
+                        }
                     }
                 }
             }
@@ -462,7 +701,7 @@ pub fn verify_geometry(
     }
 
     // 6. Craftsmanship: Parting-line gap check between ShellOuter and ShellLid
-    let outer_meshes: Vec<&TriMesh> = meshes
+    let outer_indices: Vec<usize> = meshes
         .iter()
         .enumerate()
         .filter(|(i, _)| {
@@ -470,9 +709,9 @@ pub fn verify_geometry(
                 .map(|pi| solved.parts[pi].role == PartRole::ShellOuter)
                 .unwrap_or(false)
         })
-        .map(|(_, m)| m)
+        .map(|(i, _)| i)
         .collect();
-    let lid_meshes: Vec<&TriMesh> = meshes
+    let lid_indices: Vec<usize> = meshes
         .iter()
         .enumerate()
         .filter(|(i, _)| {
@@ -480,13 +719,32 @@ pub fn verify_geometry(
                 .map(|pi| solved.parts[pi].role == PartRole::ShellLid)
                 .unwrap_or(false)
         })
-        .map(|(_, m)| m)
+        .map(|(i, _)| i)
         .collect();
-    let parting_gap_measured = if !outer_meshes.is_empty() && !lid_meshes.is_empty() {
+    let parting_gap_measured = if !outer_indices.is_empty() && !lid_indices.is_empty() {
         let mut min_d = f64::INFINITY;
-        for om in &outer_meshes {
-            for lm in &lid_meshes {
-                min_d = min_d.min(meshes_min_distance(om, lm, 5.0));
+        let max_q_bits = 5.0_f64.to_bits();
+        for &oi in &outer_indices {
+            for &li in &lid_indices {
+                let d = if let Some(c) = cache.as_deref_mut() {
+                    let key = VerifyMeshCache::canonical_pair_key(
+                        &mesh_hashes[oi],
+                        &mesh_hashes[li],
+                        max_q_bits,
+                    );
+                    if let Some(&hit) = c.parting_dist.get(&key) {
+                        c.hits += 1;
+                        hit
+                    } else {
+                        c.misses += 1;
+                        let val = meshes_min_distance(&meshes[oi], &meshes[li], 5.0);
+                        c.parting_dist.insert(key, val);
+                        val
+                    }
+                } else {
+                    meshes_min_distance(&meshes[oi], &meshes[li], 5.0)
+                };
+                min_d = min_d.min(d);
             }
         }
         let max_reasonable = match solved.units {
@@ -680,7 +938,7 @@ pub fn verify_geometry(
     for partner in partner_glbs {
         let p_meshes = load_glb_meshes(partner, scale_from_m)?;
         for pm in &p_meshes {
-            for m in &meshes {
+            for m in meshes {
                 if let Some(hit) = meshes_collide(m, pm, collide_eps) {
                     defects.push(GeoDefect {
                         severity: "P0".to_string(),
@@ -764,16 +1022,180 @@ pub fn verify_geometry(
         }
     }
 
+    // 9. Native Gate C: Rig Skin-Weight Normalization, Morph-Target Sanity & Looping-Clip Closure Audit
+    let rig_joints: usize = doc.skins().map(|s| s.joints().len()).sum();
+    let mut morph_target_count: usize = 0;
+    for gmesh in doc.meshes() {
+        let mname = gmesh.name().unwrap_or("mesh").to_string();
+        for prim in gmesh.primitives() {
+            let reader = prim.reader(|b| buffers.get(b.index()).map(|d| d.0.as_slice()));
+            if let Some(weights_iter) = reader.read_weights(0) {
+                let mut bad_rows = 0usize;
+                let mut worst_sum_err = 0.0_f64;
+                for w in weights_iter.into_f32() {
+                    let vals = [w[0] as f64, w[1] as f64, w[2] as f64, w[3] as f64];
+                    if vals.iter().any(|x| !x.is_finite() || *x < -1e-4) {
+                        bad_rows += 1;
+                        worst_sum_err = 999.0;
+                    } else {
+                        let s: f64 = vals.iter().sum();
+                        let err = (s - 1.0).abs();
+                        if err > 0.03 {
+                            bad_rows += 1;
+                            worst_sum_err = worst_sum_err.max(err);
+                        }
+                    }
+                }
+                if bad_rows > 0 {
+                    defects.push(GeoDefect {
+                        severity: "P0".to_string(),
+                        category: "skin_weights_invalid".to_string(),
+                        part: mname.clone(),
+                        message: format!(
+                            "{bad_rows} vertex skin-weight row(s) are non-finite, negative, or unnormalized (max |sum-1|={worst_sum_err:.3})"
+                        ),
+                        value: Some(round3(worst_sum_err)),
+                        location: None,
+                    });
+                }
+            }
+
+            let mut prim_aabb_span = 0.0_f64;
+            if let Some(pos_iter) = reader.read_positions() {
+                let mut bb = Aabb::empty();
+                for p in pos_iter {
+                    bb.expand_point(DVec3::new(p[0] as f64, p[1] as f64, p[2] as f64));
+                }
+                let sz = bb.size();
+                prim_aabb_span = sz.x.max(sz.y).max(sz.z);
+            }
+
+            for (ti, (disp_opt, _, _)) in reader.read_morph_targets().enumerate() {
+                morph_target_count += 1;
+                if let Some(disp_iter) = disp_opt {
+                    let mut nan_count = 0usize;
+                    let mut max_delta = 0.0_f64;
+                    for d in disp_iter {
+                        let v = DVec3::new(d[0] as f64, d[1] as f64, d[2] as f64);
+                        if !v.x.is_finite() || !v.y.is_finite() || !v.z.is_finite() {
+                            nan_count += 1;
+                        } else {
+                            max_delta = max_delta.max(v.length());
+                        }
+                    }
+                    if nan_count > 0 {
+                        defects.push(GeoDefect {
+                            severity: "P0".to_string(),
+                            category: "morph_target_nan".to_string(),
+                            part: format!("{mname}:target_{ti}"),
+                            message: format!("morph target {ti} has {nan_count} non-finite position deltas"),
+                            value: Some(nan_count as f64),
+                            location: None,
+                        });
+                    } else if prim_aabb_span > 1e-6 && max_delta > prim_aabb_span * 0.45 {
+                        defects.push(GeoDefect {
+                            severity: "P1".to_string(),
+                            category: "morph_target_extreme".to_string(),
+                            part: format!("{mname}:target_{ti}"),
+                            message: format!(
+                                "morph target {ti} max displacement ({:.2} mm) exceeds 45% of mesh span ({:.2} mm)",
+                                max_delta * 1000.0,
+                                prim_aabb_span * 1000.0
+                            ),
+                            value: Some(round3(max_delta * 1000.0)),
+                            location: None,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    if is_organic_cat {
+        for anim in doc.animations() {
+            let aname = anim.name().unwrap_or("clip").to_string();
+            for ch in anim.channels() {
+                let reader = ch.reader(|b| buffers.get(b.index()).map(|d| d.0.as_slice()));
+                let times: Vec<f32> = match reader.read_inputs() {
+                    Some(it) => it.collect(),
+                    None => continue,
+                };
+                if times.len() < 3 || (*times.last().unwrap() - times[0]) < 0.8 {
+                    continue;
+                }
+                if let Some(outputs) = reader.read_outputs() {
+                    let open_err = match outputs {
+                        gltf::animation::util::ReadOutputs::Rotations(rot) => {
+                            let qs: Vec<[f32; 4]> = rot.into_f32().collect();
+                            if qs.len() >= 2 {
+                                let a = qs[0];
+                                let b = qs[qs.len() - 1];
+                                let dot = (a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3]).abs().clamp(0.0, 1.0);
+                                let ang = 2.0 * (dot as f64).acos();
+                                if ang > 0.05 { Some(("rotation_rad", ang)) } else { None }
+                            } else {
+                                None
+                            }
+                        }
+                        gltf::animation::util::ReadOutputs::Translations(tr) => {
+                            let vs: Vec<[f32; 3]> = tr.collect();
+                            if vs.len() >= 2 {
+                                let a = DVec3::new(vs[0][0] as f64, vs[0][1] as f64, vs[0][2] as f64);
+                                let b = DVec3::new(vs[vs.len() - 1][0] as f64, vs[vs.len() - 1][1] as f64, vs[vs.len() - 1][2] as f64);
+                                let d_mm = (b - a).length() * 1000.0;
+                                if d_mm > 0.5 { Some(("translation_mm", d_mm)) } else { None }
+                            } else {
+                                None
+                            }
+                        }
+                        gltf::animation::util::ReadOutputs::MorphTargetWeights(mw) => {
+                            let vals: Vec<f32> = mw.into_f32().collect();
+                            let stride = vals.len() / times.len();
+                            if stride > 0 && times.len() >= 2 {
+                                let mut max_d = 0.0_f64;
+                                for k in 0..stride {
+                                    let a = vals[k] as f64;
+                                    let b = vals[(times.len() - 1) * stride + k] as f64;
+                                    max_d = max_d.max((b - a).abs());
+                                }
+                                if max_d > 0.03 { Some(("morph_weight", max_d)) } else { None }
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    };
+                    if let Some((kind, err)) = open_err {
+                        defects.push(GeoDefect {
+                            severity: "P1".to_string(),
+                            category: "animation_loop_open".to_string(),
+                            part: format!("{aname}:node_{}", ch.target().node().index()),
+                            message: format!(
+                                "looping organic clip {:?} has non-matching start/end {} ({:.4})",
+                                aname, kind, err
+                            ),
+                            value: Some(round3(err)),
+                            location: None,
+                        });
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
     let p0_count = defects.iter().filter(|d| d.severity == "P0").count();
     let p1_count = defects.iter().filter(|d| d.severity == "P1").count();
 
     Ok(GeoVerifyReport {
-        glb_path: glb_path.display().to_string(),
+        glb_path: scene.glb_path.clone(),
+        glb_sha256,
         blueprint_name: solved.name.clone(),
         units: solved.units.label().to_string(),
         mesh_count: meshes.len(),
         total_tris,
         watertight_meshes,
+        thin_organic_meshes,
         non_watertight_meshes,
         layer_connectivity,
         zfight_total_area: round3(zfight_total_area),
@@ -781,11 +1203,43 @@ pub fn verify_geometry(
         parting_gap_measured,
         exterior_sharp_edge_ratio,
         blueprint_drift_max: round3(blueprint_drift_max),
+        rig_joints,
+        morph_target_count,
         p0_count,
         p1_count,
         passed: p0_count == 0,
         defects,
     })
+}
+
+fn compute_mesh_geo_receipt(m: &TriMesh) -> CachedMeshGeo {
+    let topo = m.topology_stats();
+    let mut valid_tris = 0usize;
+    let mut reversed_tris = 0usize;
+    if !m.normals.is_empty() && m.normals.len() == m.verts.len() && !m.tris.is_empty() {
+        for t in &m.tris {
+            let v0 = m.verts[t[0]];
+            let v1 = m.verts[t[1]];
+            let v2 = m.verts[t[2]];
+            let fnrm = (v1 - v0).cross(v2 - v0);
+            if fnrm.length_squared() < 1e-18 {
+                continue;
+            }
+            let avg_n = m.normals[t[0]] + m.normals[t[1]] + m.normals[t[2]];
+            if avg_n.length_squared() < 1e-12 {
+                continue;
+            }
+            valid_tris += 1;
+            if fnrm.dot(avg_n) < 0.0 {
+                reversed_tris += 1;
+            }
+        }
+    }
+    CachedMeshGeo {
+        topo,
+        valid_tris,
+        reversed_tris,
+    }
 }
 
 fn round3(v: f64) -> f64 {

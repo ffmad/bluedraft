@@ -67,6 +67,11 @@ impl<'a> AnimatedGlb<'a> {
         Ok(Self { glb, doc })
     }
 
+    /// Keep the validated GLB and its borrowed BIN for metadata-only changes.
+    pub(crate) fn into_glb(self) -> Glb<'a> {
+        self.glb
+    }
+
     pub fn clips(&self) -> Vec<ClipInfo> {
         self.doc
             .animations()
@@ -80,6 +85,21 @@ impl<'a> AnimatedGlb<'a> {
                 channels: clip.channels().count(),
             })
             .collect()
+    }
+
+    /// Freeze the authored node transforms without advancing any clip.
+    pub fn rest_pose(mut self) -> Result<Vec<u8>> {
+        let mut root: Value = serde_json::from_slice(&self.glb.json)?;
+        root.as_object_mut()
+            .context("glTF object")?
+            .remove("animations");
+        if let Some(len) = trim_track_suffix(&self.doc, &mut root) {
+            if let Some(Cow::Borrowed(bin)) = self.glb.bin {
+                self.glb.bin = Some(Cow::Borrowed(&bin[..len]));
+            }
+        }
+        self.glb.json = Cow::Owned(serde_json::to_vec(&root)?);
+        Ok(self.glb.to_vec()?)
     }
 
     /// Decode a clip once for arbitrary, independent seeks in any order.

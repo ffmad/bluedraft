@@ -1,0 +1,15 @@
+[package]
+name = "bluedraft-environment"
+description = "Deterministic metre-scale terrain, path grading and placement for BlueDraft"
+edition.workspace = true
+version.workspace = true
+license-file.workspace = true
+repository.workspace = true
+readme.workspace = true
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true

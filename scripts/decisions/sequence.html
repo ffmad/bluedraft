@@ -1,0 +1,139 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'">
+<title>BlueDraft · Cutout review</title>
+<style>
+:root{color-scheme:dark;--ink:#eef3f2;--dim:#9bb1b8;--line:#344450;--sea:#acedd6;--light:#192831}
+*{box-sizing:border-box}body{margin:0;color:var(--ink);background:#0d141b;font:15px/1.42 ui-sans-serif,system-ui,sans-serif}
+header,main{width:min(1450px,95vw);margin:auto}header,.nav,.vote,.tabs{display:flex;align-items:center;gap:8px;flex-wrap:wrap}header{padding:17px 0;border-bottom:1px solid var(--line)}header b{font-size:18px;margin-right:8px}
+header .brand{color:var(--sea);font-size:13px;font-weight:800;letter-spacing:.12em;text-transform:uppercase}
+header .count,.nav .pos{margin-left:auto;font-variant-numeric:tabular-nums}
+button{font:inherit;padding:9px 14px;border-radius:9px;background:var(--light);color:inherit;border:1px solid var(--line);cursor:pointer;min-height:42px}
+button:hover:not(:disabled),button:focus-visible{border-color:var(--sea);background:#254238}
+button[aria-pressed=true],button.download{background:var(--sea);color:#14352b}
+button:disabled{opacity:.48;cursor:default}button.download:hover:not(:disabled){background:#cef9ea}
+.nav{margin:15px 0}h1{font-size:clamp(20px,2.5vw,30px);font-weight:600;margin:0;letter-spacing:-.03em}
+.views{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}
+article{background:#17242f;border-radius:14px;padding:12px;min-width:0;border:1px solid transparent}
+article.active{border-color:#a7e3d0;background:#1e3538}article small{display:block;font-size:13px;text-align:center;margin:0 0 10px;font-variant-numeric:tabular-nums;color:#c8d5db}
+canvas{display:block;width:100%;height:clamp(230px,50vh,670px);object-fit:contain;border-radius:5px;background:#101922}
+.hint{color:var(--dim);margin:12px 0;font-size:14px}.vote button{flex-grow:1}.vote button span{opacity:.67;margin-right:9px;font-size:12px}
+#alert{color:#ffbba1}#rail{display:flex;gap:3px;margin:14px 0 22px}#rail button{padding:0;min-height:14px;border:0;flex:1;background:#2e424f;border-radius:3px}
+#rail .done{background:#619d90}#rail button[aria-current=true]{background:var(--sea);box-shadow:0 0 0 1px var(--sea)}
+@media(max-width:730px){.views{grid-template-columns:repeat(2,1fr);gap:7px}article{padding:7px}.active{grid-row:1;grid-column:1/-1}canvas{height:16vh}.active canvas{height:35vh}header{padding:9px 0}header b{display:none}button{font-size:13px;padding:7px 10px}.pos{display:none}h1{width:100%}#rail{gap:1px}.tabs{margin-right:auto}.nav{margin:9px 0}.hint{font-size:13px}.vote{gap:4px}}
+</style>
+</head><body>
+<header><span class="brand">BlueDraft</span><b>Cutout review</b><span class="count" id="progress">Checking frames…</span><button class="download" disabled id="save">Save labels</button></header>
+<main>
+<div class="nav"><h1>Is the selected cutout complete?</h1><span class="pos" id="position"></span>
+<div class="tabs"><button data-mode="cut" aria-pressed="true">Cutout</button><button data-mode="raw">Source</button><button data-mode="edge">Overlay</button></div>
+<button id="prev" aria-label="Previous sample">←</button><button id="next" aria-label="Next sample">→</button></div>
+<div id="alert" role="alert"></div>
+<div class="views" id="views"></div>
+<p class="hint">Judge the outlined frame. Use adjacent views for context. Hold Space for the original. Use ← → to navigate. Keep the subject and its self-shadow. Exclude cast shadows and background visible through gaps.</p>
+<div class="vote" id="vote"></div><nav id="rail" aria-label="Jump to sample"></nav>
+<p class="hint">Private · Embedded source images · Works offline · Save before closing. Labels stay separate from model training.</p>
+</main>
+<script>
+'use strict';
+const data=/* DATA */null;
+const el=id=>document.getElementById(id), qs=s=>[...document.querySelectorAll(s)];
+const votes=new Map(), decoded=new Map();
+let at=0, mode='cut', hold=false, ready=false, saved=false;
+async function decode(b64, size,expected,rgb){
+ const img=new Image();
+ img.src='data:image/png;base64,'+b64;
+ await img.decode();
+ const [w,h]=size;
+ if(img.naturalWidth!==w||img.naturalHeight!==h)throw Error('Size mismatch');
+ const c=document.createElement('canvas');c.width=w;c.height=h;
+ const g=c.getContext('2d'); g.drawImage(img,0,0);
+ const a=g.getImageData(0,0,w,h).data;
+ const samples=new Uint8Array(w*h*(rgb?3:1));
+ for(let i=0,j=0;i<a.length;i+=4){
+   if(a[i+3]!==255||(!rgb&&(a[i]!==a[i+1]||a[i]!==a[i+2])))throw Error('Unsupported pixel format');
+   samples[j++]=a[i];
+   if(rgb){samples[j++]=a[i+1];samples[j++]=a[i+2]}
+ }
+ const sum=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',samples)),v=>v.toString(16).padStart(2,'0')).join('');
+ if(sum!==expected)throw Error('Evidence digest mismatch');
+ return rgb?a:samples;
+}
+function frame(id){
+ const f=data.frames[id], [w,h]=f.size, [rgb,m]=decoded.get(id);
+ const canvas=document.createElement('canvas');canvas.width=w;canvas.height=h;
+ const c=canvas.getContext('2d'), image=c.createImageData(w,h), a=image.data;
+ a.set(rgb);
+ if(!hold&&mode!=='raw'){
+  for(let i=0;i<m.length;i++){
+    const j=i*4;
+    if(mode==='cut'){
+      const t=m[i]/255;
+      for(let k=0;k<3;k++)a[j+k]=a[j+k]*t+(26+k*5)*(1-t);
+    }else if(m[i]<128){
+      a[j]*=.53;a[j+1]*=.53;a[j+2]*=.53;
+    }else if(m[i-1]<128||m[i+1]<128||m[i-w]<128||m[i+w]<128){
+     a[j]=87;a[j+1]=255;a[j+2]=192;
+    }
+  }
+ }
+ c.putImageData(image,0,0);return canvas;
+}
+function draw(){
+ if(!ready)return;
+ const item=data.items[at],t=data.frames[item.key].time;
+ el('views').replaceChildren();
+ for(const key of item.context){
+   const panel=document.createElement('article'),active=key===item.key,stamp=document.createElement('small');
+   panel.classList.toggle('active',active);const dt=data.frames[key].time-t;
+   stamp.textContent=(active?'Selected':dt<0?'Earlier':'Later')+'  ·  '+(data.frames[key].time/1000).toFixed(2)+' s';
+   panel.append(stamp,frame(key));el('views').append(panel);
+ }
+ el('progress').textContent=votes.size+' of '+data.items.length+' reviewed';
+ el('position').textContent='Sample '+(at+1);
+ for(const b of qs('[data-mode]'))b.setAttribute('aria-pressed',String(b.dataset.mode===(hold?'raw':mode)));
+ for(const b of qs('#vote button'))b.setAttribute('aria-pressed',String(b.dataset.label===votes.get(item.key)));
+ qs('#rail button').forEach((b,i)=>{b.classList.toggle('done',votes.has(data.items[i].key));b.setAttribute('aria-current',String(i===at))});
+ el('save').disabled=votes.size!==data.items.length;
+}
+function go(i){at=(i+data.items.length)%data.items.length;draw()}
+function mark(i){
+ if(!ready)return;
+ votes.set(data.items[at].key,data.labels[i]);saved=false;
+ const n=data.items.length;
+ for(let j=1;j<n;j++)if(!votes.has(data.items[(at+j)%n].key)){go(at+j);return}
+ draw();
+}
+async function start(){
+ let count=0;
+ for (const [key,f] of Object.entries(data.frames)){
+  decoded.set(key,[await decode(f.image,f.size,f.rgb,true),await decode(f.matte,f.size,f.mask,false)]);
+  el('progress').textContent='Checked '+(++count)+' frames';
+ }
+ for(const [i,name] of ['Complete','Missing part','Extra background','Filled opening','Uncertain'].entries()){
+   const b=document.createElement('button'),k=document.createElement('span');k.textContent=String(i+1);b.append(k,name);
+   b.dataset.label=data.labels[i];b.onclick=()=>mark(i);el('vote').append(b);
+ }
+ data.items.forEach((_,i)=>{const b=document.createElement('button');b.setAttribute('aria-label','Sample '+(i+1));b.onclick=()=>go(i);el('rail').append(b)});
+ for(const b of qs('[data-mode]'))b.onclick=()=>{mode=b.dataset.mode;draw()};
+ el('prev').onclick=()=>go(at-1);el('next').onclick=()=>go(at+1);
+ document.addEventListener('keydown',e=>{
+   if(e.altKey||e.metaKey||e.ctrlKey)return;
+   if(e.key===' '){e.preventDefault();if(!hold){hold=true;draw()}}
+   else if(e.key==='ArrowLeft'||e.key==='ArrowRight')go(at+(e.key==='ArrowLeft'?-1:1));
+   else if(!e.repeat&&/^[1-5]$/.test(e.key))mark(Number(e.key)-1);
+ });
+ const reset=()=>{if(hold){hold=false;draw()}};
+ window.addEventListener('blur',reset);window.addEventListener('keyup',e=>{if(e.key===' ')reset()});
+ el('save').onclick=()=>{
+   const output={version:data.version,revision:data.revision,votes:[...votes]};
+   const a=document.createElement('a');a.download='labels-'+data.revision.slice(0,10)+'.json';
+   const u=URL.createObjectURL(new Blob([JSON.stringify(output,null,2)],{type:'application/json'}));a.href=u;a.click();setTimeout(()=>URL.revokeObjectURL(u),5000);saved=true;
+ };
+ window.onbeforeunload=e=>{if(votes.size&&!saved){e.preventDefault();e.returnValue=''}};
+ ready=true;draw();
+}
+start().catch(err=>{el('progress').textContent='Review unavailable';el('alert').textContent=err.message});
+</script></body></html>
+

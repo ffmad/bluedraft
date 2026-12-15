@@ -16,26 +16,32 @@
 
 use anyhow::{anyhow, bail, Context, Result};
 use bluedraft_engine::animate::inject_glb_animations;
-use bluedraft_engine::dfm::{run_dfm_check, DfmOptions, DfmProcess};
+use bluedraft_engine::dfm::{run_dfm_check_meshes, DfmOptions, DfmProcess};
 use bluedraft_engine::ecad::emit_ecad_constraints;
 use bluedraft_engine::emit::{emit_blueprint_svg, emit_sculta_params};
 use bluedraft_engine::hierarchy::{
     assemble_glbs_at_depth, merge_world_glb_into_file, solve_blueprint_tree_at_depth,
     solve_recursive_at_depth,
 };
+use bluedraft_engine::mesh::LoadedGlbScene;
 use bluedraft_engine::schema::BuildPipelineSpec;
 use bluedraft_engine::solve::solve_blueprint;
-use bluedraft_engine::verify_geo::verify_geometry;
+use bluedraft_engine::verify_cache::VerifyMeshCache;
+use bluedraft_engine::verify_geo::verify_geometry_scene;
+use bluedraft_engine::verify_mech::verify_mechanics_meshes;
 use bluedraft_engine::verify_tex::verify_textures;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::Instant;
 
 #[derive(Debug, Clone)]
 pub struct BuildOptions {
+    pub interpretation: Option<PathBuf>,
+    /// Optional explicit `bluedraft.evidence.v1` ledger override (auto-loads root `[meta].evidence` when omitted).
+    pub evidence: Option<PathBuf>,
     pub force: bool,
     pub dry_run: bool,
     /// Reject external project hooks and unsupported operations before writing any outputs.
@@ -56,6 +62,8 @@ pub struct BuildOptions {
 impl Default for BuildOptions {
     fn default() -> Self {
         Self {
+            interpretation: None,
+            evidence: None,
             force: false,
             dry_run: false,
             native_only: false,
@@ -103,6 +111,9 @@ struct BuildCacheFile {
     stages: BTreeMap<String, String>,
 }
 
+mod atlas_store;
+mod bake_cache;
+mod geometry_cache;
 mod preflight;
 pub use preflight::{preflight, Diagnostic, GeometryInput, PreflightReport};
 
@@ -124,6 +135,8 @@ pub fn run_build_pipeline(spec_path: &Path, opts: &BuildOptions) -> Result<Build
     let out_stem = inputs.out_stem;
     let child_specs = inputs.child_specs;
     let root_glb_path = inputs.root_glb;
+    let bound_evidence_sha = inputs.evidence.as_ref().map(|e| e.sha256.clone());
+    let reference_intent_sha = inputs.reference_intent.as_ref().map(|r| r.sha256.clone());
 
     let cache_path = work_dir.join(format!(".bluedraft_cache{depth_tag}.json"));
     let mut cache = if opts.force {
@@ -137,7 +150,7 @@ pub fn run_build_pipeline(spec_path: &Path, opts: &BuildOptions) -> Result<Build
 
     let mut stages: Vec<StageResult> = Vec::new();
 
-    let policy = format!(
+    let mut policy = format!(
         "assembly-mass-v2:{}:{:?}:{}:{}:{}:{}:{}:{:?}:{}",
         env!("CARGO_PKG_VERSION"),
         opts.max_depth,
@@ -149,8 +162,13 @@ pub fn run_build_pipeline(spec_path: &Path, opts: &BuildOptions) -> Result<Build
         opts.dfm_process,
         opts.skip_dfm
     );
+    if spec.layout.is_some() {
+        policy.push_str(":layout-v3");
+    }
     if cache.stages.get("policy") != Some(&policy) {
-        cache.stages.clear();
+        // The recipe hash contains the bound dimensions, sources, destination
+        // and imports. Changing verification settings does not change the mesh.
+        cache.stages.retain(|k, _| k.starts_with("sculta:"));
         cache.stages.insert("policy".into(), policy.clone());
     }
     // --- STAGE 1: SOLVE (+ RECURSIVE) ---
@@ -159,6 +177,14 @@ pub fn run_build_pipeline(spec_path: &Path, opts: &BuildOptions) -> Result<Build
     solve_hasher
         .update(format!("depth={:?}:proxies={}:", opts.max_depth, opts.emit_proxies).as_bytes());
     hash_file_into(&mut solve_hasher, &spec_abs)?;
+    if let Some(ev_sha) = &bound_evidence_sha {
+        solve_hasher.update(b"evidence:");
+        solve_hasher.update(ev_sha.as_bytes());
+    }
+    if let Some(ri_sha) = &reference_intent_sha {
+        solve_hasher.update(b"reference_intent:");
+        solve_hasher.update(ri_sha.as_bytes());
+    }
     for cp in &child_specs {
         if cp.exists() {
             hash_file_into(&mut solve_hasher, cp)?;
@@ -256,12 +282,21 @@ pub fn run_build_pipeline(spec_path: &Path, opts: &BuildOptions) -> Result<Build
     }
     let mut temp_recipes = TempRecipes(Vec::new());
     let mut dirty_sculta = Vec::new();
+    let cache_root = std::env::var_os("BLUEDRAFT_GEOMETRY_CACHE")
+        .map(PathBuf::from)
+        .filter(|dir| opts.native_only && dir.is_absolute());
+    let compiler = (!inputs.recipes.is_empty())
+        .then(geometry_cache::compiler_id)
+        .flatten();
     for job in &inputs.recipes {
         let (stage_key, sc_path, out_glb) = (&job.key, &job.path, &job.output);
         let mut h = Sha256::new();
         // Dimensions are part of the bound text. Unrelated blueprint edits
         // should not trigger a fresh compile of every geometry source.
-        h.update(b"bound-recipe-v1:");
+        h.update(b"bound-recipe-v2:");
+        if let Some(id) = &compiler {
+            h.update(id.as_bytes());
+        }
         h.update(job.output.as_os_str().as_encoded_bytes());
         h.update(&(job.source.len() as u64).to_le_bytes());
         h.update(job.source.as_bytes());
@@ -269,6 +304,11 @@ pub fn run_build_pipeline(spec_path: &Path, opts: &BuildOptions) -> Result<Build
             hash_file_into(&mut h, path)?;
         }
         let hhex = h.finish_hex();
+        let entry = cache_root
+            .as_deref()
+            .zip(compiler.as_deref())
+            .filter(|_| job.imports.is_empty())
+            .map(|(root, id)| geometry_cache::entry(root, id, &job.source));
         if !opts.force
             && cache.stages.get(stage_key).map(String::as_str) == Some(&hhex)
             && out_glb.exists()
@@ -291,6 +331,22 @@ pub fn run_build_pipeline(spec_path: &Path, opts: &BuildOptions) -> Result<Build
                 detail: "modified .sculta".to_string(),
             });
         } else {
+            if !opts.force
+                && entry
+                    .as_ref()
+                    .is_some_and(|p| geometry_cache::restore(p, out_glb))
+            {
+                stages.push(StageResult {
+                    stage: stage_key.clone(),
+                    status: "cached".to_owned(),
+                    duration_ms: 0,
+                    hash: short_hash(&hhex),
+                    output: rel_str(&work_dir, out_glb),
+                    detail: "restored compiled native geometry".to_owned(),
+                });
+                cache.stages.insert(stage_key.clone(), hhex);
+                continue;
+            }
             let input = if job.generated {
                 let generated = sc_path.with_extension(format!(
                     "{}.{}.bound.sculta",
@@ -304,7 +360,7 @@ pub fn run_build_pipeline(spec_path: &Path, opts: &BuildOptions) -> Result<Build
             } else {
                 sc_path.clone()
             };
-            dirty_sculta.push((job, input, hhex));
+            dirty_sculta.push((job, input, hhex, entry));
         }
     }
 
@@ -312,7 +368,7 @@ pub fn run_build_pipeline(spec_path: &Path, opts: &BuildOptions) -> Result<Build
         let results: Vec<Result<(String, String, StageResult)>> = std::thread::scope(|s| {
             let handles: Vec<_> = dirty_sculta
                 .iter()
-                .map(|(job, sc_path, hhex)| {
+                .map(|(job, sc_path, hhex, entry)| {
                     let (key, out_glb) = (&job.key, &job.output);
                     let wd = work_dir.clone();
                     s.spawn(move || {
@@ -330,6 +386,10 @@ pub fn run_build_pipeline(spec_path: &Path, opts: &BuildOptions) -> Result<Build
                         if !out.status.success() {
                             let stderr = String::from_utf8_lossy(&out.stderr);
                             bail!("sculta eval failed on {:?}: {}", sc_path, stderr.trim());
+                        }
+                        if let Some(path) = entry {
+                            // A read-only or full cache never blocks production.
+                            let _ = geometry_cache::store(path, out_glb);
                         }
                         Ok((
                             key.clone(),
@@ -357,6 +417,8 @@ pub fn run_build_pipeline(spec_path: &Path, opts: &BuildOptions) -> Result<Build
             stages.push(st);
         }
     }
+
+    checkpoint(&cache_path, &cache, &stages, opts.dry_run, "sculta:")?;
 
     // --- STAGE 3: MCAD -> ECAD CONTRACT (`pcb_constraints.json`) ---
     let want_ecad = cfg.emit_ecad.unwrap_or(true);
@@ -638,15 +700,28 @@ pub fn run_build_pipeline(spec_path: &Path, opts: &BuildOptions) -> Result<Build
         });
     }
 
+    checkpoint(&cache_path, &cache, &stages, opts.dry_run, "assemble")?;
+
     // --- STAGE 5: VERIFY-GEO ---
     let vgeo_path = work_dir.join(format!("verify_geo{depth_tag}.json"));
     let mut gh = Sha256::new();
-    gh.update(format!("vgeo:steps={}:", opts.sweep_steps).as_bytes());
+    gh.update(format!("vgeo_v2:steps={}:", opts.sweep_steps).as_bytes());
     gh.update(solve_hash.as_bytes());
     if raw_glb_path.exists() {
         hash_file_into(&mut gh, &raw_glb_path)?;
     }
     let geo_hash = gh.finish_hex();
+    // Parse raw_glb_path ONCE and share TriMeshes (+ BVHs) across verify_geo, dfm, and verify_mech.
+    // Reuse content-addressed per-mesh & pairwise verification receipts across incremental edits.
+    let verify_cache_path = work_dir.join(".bluedraft_verify_cache.json");
+    let mut verify_cache = if opts.force {
+        VerifyMeshCache::default()
+    } else {
+        VerifyMeshCache::load(&verify_cache_path)
+    };
+    let mut verify_cache_dirty = false;
+    let mut shared_scene: Option<LoadedGlbScene> = None;
+    let bp_scale_from_m = 1.0 / solved_tree.units.to_meters();
     let t0 = Instant::now();
     if !opts.force
         && cache.stages.get("verify_geo").map(String::as_str) == Some(&geo_hash)
@@ -670,7 +745,19 @@ pub fn run_build_pipeline(spec_path: &Path, opts: &BuildOptions) -> Result<Build
             detail: format!("would verify geometry (sweep_steps={})", opts.sweep_steps),
         });
     } else {
-        let rep = verify_geometry(&raw_glb_path, &solved_tree, &[], None, opts.sweep_steps)?;
+        if shared_scene.is_none() {
+            shared_scene = Some(LoadedGlbScene::load(&raw_glb_path, bp_scale_from_m)?);
+        }
+        let scene_ref = shared_scene.as_ref().unwrap();
+        let rep = verify_geometry_scene(
+            scene_ref,
+            &solved_tree,
+            &[],
+            None,
+            opts.sweep_steps,
+            Some(&mut verify_cache),
+        )?;
+        verify_cache_dirty = true;
         fs::write(&vgeo_path, serde_json::to_string_pretty(&rep)?)?;
         if !rep.passed || (opts.strict && rep.p1_count > 0) {
             bail!(
@@ -718,7 +805,7 @@ pub fn run_build_pipeline(spec_path: &Path, opts: &BuildOptions) -> Result<Build
                 .unwrap_or(DfmProcess::Mold),
         };
         let mut dh = Sha256::new();
-        dh.update(format!("dfm_v1:{}:{}:", proc.label(), opts.dfm_heatmap).as_bytes());
+        dh.update(format!("dfm_v2:{}:{}:", proc.label(), opts.dfm_heatmap).as_bytes());
         dh.update(geo_hash.as_bytes());
         let dfm_hash = dh.finish_hex();
         let t0 = Instant::now();
@@ -749,7 +836,20 @@ pub fn run_build_pipeline(spec_path: &Path, opts: &BuildOptions) -> Result<Build
                 include_heatmap: opts.dfm_heatmap,
                 ..DfmOptions::default()
             };
-            let rep = run_dfm_check(&raw_glb_path, &solved_tree, &dfm_opts)?;
+            if shared_scene.is_none() {
+                shared_scene = Some(LoadedGlbScene::load(&raw_glb_path, bp_scale_from_m)?);
+            }
+            let scene_ref = shared_scene.as_ref().unwrap();
+            let meshes_mm = scene_ref.meshes_at_scale(1000.0);
+            let rep = run_dfm_check_meshes(
+                &scene_ref.glb_path,
+                &scene_ref.glb_sha256,
+                meshes_mm.as_ref(),
+                &solved_tree,
+                &dfm_opts,
+                Some(&mut verify_cache),
+            )?;
+            verify_cache_dirty = true;
             fs::write(&dfm_path, serde_json::to_string_pretty(&rep)?)?;
             if !rep.passed || (opts.strict_dfm && rep.p1_count > 0) {
                 bail!(
@@ -778,6 +878,73 @@ pub fn run_build_pipeline(spec_path: &Path, opts: &BuildOptions) -> Result<Build
             });
         }
     }
+
+    // Lightweight mechanical mass / CoM / articulated tip-over audit (`verify_mech.json`)
+    {
+        let mech_path = work_dir.join("verify_mech.json");
+        let mut mh = Sha256::new();
+        mh.update(b"verify_mech_v1:");
+        mh.update(geo_hash.as_bytes());
+        let mech_hash = mh.finish_hex();
+        let t0 = Instant::now();
+        if !opts.force
+            && cache.stages.get("verify_mech").map(String::as_str) == Some(&mech_hash)
+            && mech_path.exists()
+        {
+            stages.push(StageResult {
+                stage: "verify_mech".to_string(),
+                status: "cached".to_string(),
+                duration_ms: 0,
+                hash: short_hash(&mech_hash),
+                output: Some("verify_mech.json".to_string()),
+                detail: "unchanged mass & tip-over check".to_string(),
+            });
+        } else if opts.dry_run {
+            stages.push(StageResult {
+                stage: "verify_mech".to_string(),
+                status: "would_rebuild".to_string(),
+                duration_ms: 0,
+                hash: short_hash(&mech_hash),
+                output: Some("verify_mech.json".to_string()),
+                detail: "would compute CoM, mass BOM & articulated tip-over margin".to_string(),
+            });
+        } else {
+            if shared_scene.is_none() {
+                shared_scene = Some(LoadedGlbScene::load(&raw_glb_path, bp_scale_from_m)?);
+            }
+            let scene_ref = shared_scene.as_ref().unwrap();
+            if let Ok(mrep) = verify_mechanics_meshes(
+                &scene_ref.glb_path,
+                &scene_ref.meshes,
+                solved_tree.units.to_meters(),
+                &solved_tree,
+                2.0,
+            ) {
+                let _ = fs::write(&mech_path, serde_json::to_string_pretty(&mrep)?);
+                cache
+                    .stages
+                    .insert("verify_mech".to_string(), mech_hash.clone());
+                stages.push(StageResult {
+                    stage: "verify_mech".to_string(),
+                    status: "rebuilt".to_string(),
+                    duration_ms: t0.elapsed().as_millis() as u64,
+                    hash: short_hash(&mech_hash),
+                    output: Some("verify_mech.json".to_string()),
+                    detail: format!(
+                        "mass={:.1}g, min_tip_margin={:.1}mm ({})",
+                        mrep.total_mass_g,
+                        mrep.min_tip_margin_mm,
+                        if mrep.passed { "stable" } else { "tip-risk" }
+                    ),
+                });
+            }
+        }
+    }
+    if verify_cache_dirty && !opts.dry_run {
+        let _ = verify_cache.save(&verify_cache_path);
+    }
+
+    checkpoint(&cache_path, &cache, &stages, opts.dry_run, "verify_geo")?;
 
     // --- STAGE 7: OPTIONAL DECAL GENERATOR ---
     let decal_script = inputs.decals;
@@ -829,13 +996,21 @@ pub fn run_build_pipeline(spec_path: &Path, opts: &BuildOptions) -> Result<Build
     }
 
     // --- STAGE 8: OPTIONAL PBR BAKE + POST-BAKE OPTICS ---
+    // The in-memory layout recipe owns the bake when no project config is
+    // supplied. The native baker expects a path. Avoid writing on preflight,
+    // leaking generated config into archives or overwriting any authored file.
+    let layout_config = inputs
+        .layout_bake
+        .as_ref()
+        .map(serde_json::to_vec)
+        .transpose()?;
     let bake_cfg_path = inputs.bake_config;
     let baker_script = inputs.baker;
     let post_bake = inputs.post_bake;
     let baked_glb_path = work_dir.join(format!("{out_stem}_baked.glb"));
 
     let mut animate_src_glb = raw_glb_path.clone();
-    if !opts.skip_bake && bake_cfg_path.exists() {
+    if !opts.skip_bake && (layout_config.is_some() || bake_cfg_path.exists()) {
         let Some(ref bscript) = baker_script else {
             bail!(
                 "Bake config at {:?} requires bluedraft-baker. Set BLUEDRAFT_BAKER or put the executable on PATH.",
@@ -844,29 +1019,19 @@ pub fn run_build_pipeline(spec_path: &Path, opts: &BuildOptions) -> Result<Build
         };
         let mut bh = Sha256::new();
         let png = cfg.bake_no_webp.unwrap_or(true);
-        bh.update(b"bake_v3:");
+        bh.update(b"bake_v4:");
         bh.update(&[u8::from(png)]);
         if raw_glb_path.exists() {
             hash_file_into(&mut bh, &raw_glb_path)?;
         }
-        hash_file_into(&mut bh, &bake_cfg_path)?;
+        let cacheable_recipe =
+            bake_cache::hash_recipe(&mut bh, &work_dir, &bake_cfg_path, layout_config.as_deref())?;
+        // Includes the resolved executable bytes (also part of each Baker atlas key).
         for file in baker_inputs(bscript) {
             hash_file_into(&mut bh, &file)?;
         }
         if let Some(ref pb) = post_bake {
             hash_file_into(&mut bh, pb)?;
-        }
-        // Hash all decal PNGs inside `decals/` if present
-        let decals_dir = work_dir.join("decals");
-        if decals_dir.is_dir() {
-            let mut dfiles: Vec<PathBuf> = fs::read_dir(&decals_dir)?
-                .filter_map(|e| e.ok().map(|x| x.path()))
-                .filter(|p| p.is_file())
-                .collect();
-            dfiles.sort();
-            for df in dfiles {
-                hash_file_into(&mut bh, &df)?;
-            }
         }
         let bake_hash = bh.finish_hex();
         let t0 = Instant::now();
@@ -880,7 +1045,7 @@ pub fn run_build_pipeline(spec_path: &Path, opts: &BuildOptions) -> Result<Build
                 duration_ms: 0,
                 hash: short_hash(&bake_hash),
                 output: rel_str(&work_dir, &baked_glb_path),
-                detail: "unchanged raw GLB, bake_config & decals".to_string(),
+                detail: "unchanged raw GLB, material inputs & baker".to_string(),
             });
         } else if opts.dry_run {
             stages.push(StageResult {
@@ -893,6 +1058,15 @@ pub fn run_build_pipeline(spec_path: &Path, opts: &BuildOptions) -> Result<Build
             });
         } else {
             let mut cmd = baker_command(bscript);
+            let bake_cfg_path = if let Some(data) = &layout_config {
+                let path = work_dir.join(format!(".layout.{}.bake.json", std::process::id()));
+                let mut file = fs::File::create_new(&path)?;
+                temp_recipes.0.push(path.clone());
+                std::io::Write::write_all(&mut file, data)?;
+                path
+            } else {
+                bake_cfg_path
+            };
             cmd.arg("--in")
                 .arg(&raw_glb_path)
                 .arg("--config")
@@ -903,9 +1077,17 @@ pub fn run_build_pipeline(spec_path: &Path, opts: &BuildOptions) -> Result<Build
             if png {
                 cmd.arg("--no-webp");
             }
+            let store =
+                if png && preflight::native_baker(&work_dir, bscript, cfg.baker_script.is_some()) {
+                    bake_cache::configure(&mut cmd, &spec_abs, opts.force, cacheable_recipe)
+                } else {
+                    None
+                };
             let out = cmd
                 .output()
                 .with_context(|| format!("running PBR baker {:?}", bscript))?;
+            // Account for any completed atlas writes, even on a later Baker error.
+            let pruning = store.map(atlas_store::Store::finish).transpose();
             if !out.status.success() {
                 bail!(
                     "PBR baker failed:\n{}\n{}",
@@ -934,22 +1116,31 @@ pub fn run_build_pipeline(spec_path: &Path, opts: &BuildOptions) -> Result<Build
                 }
             }
             cache.stages.insert("bake".to_string(), bake_hash.clone());
+            let mut detail = "baked PBR atlas".to_owned();
+            if !active_ecad_glbs.is_empty() {
+                detail.push_str(&format!(
+                    " + {} routed ECAD board(s) preserved",
+                    active_ecad_glbs.len()
+                ));
+            } else if post_bake.is_some() {
+                detail.push_str(" + optical materials");
+            }
+            bake_cache::report(&mut detail, &out.stdout);
+            match pruning {
+                Ok(Some(1)) => detail.push_str(" (evicted 1 automatic atlas record)"),
+                Ok(Some(n)) if n > 1 => {
+                    detail.push_str(&format!(" (evicted {n} automatic atlas records)"))
+                }
+                Err(_) => detail.push_str(" (automatic cache cleanup skipped)"),
+                _ => {}
+            }
             stages.push(StageResult {
                 stage: "bake".to_string(),
                 status: "rebuilt".to_string(),
                 duration_ms: t0.elapsed().as_millis() as u64,
                 hash: short_hash(&bake_hash),
                 output: rel_str(&work_dir, &baked_glb_path),
-                detail: if !active_ecad_glbs.is_empty() {
-                    format!(
-                        "baked PBR atlas + {} routed ECAD board(s) preserved",
-                        active_ecad_glbs.len()
-                    )
-                } else if post_bake.is_some() {
-                    "baked PBR atlas + optical materials".to_string()
-                } else {
-                    "baked PBR atlas".to_string()
-                },
+                detail,
             });
         }
         animate_src_glb = baked_glb_path.clone();
@@ -969,9 +1160,12 @@ pub fn run_build_pipeline(spec_path: &Path, opts: &BuildOptions) -> Result<Build
         });
     }
 
+    checkpoint(&cache_path, &cache, &stages, opts.dry_run, "bake")?;
+
     // --- STAGE 9: ANIMATE ---
     let anim_glb_path = work_dir.join(format!("{out_stem}_animated.glb"));
     let mut ah = Sha256::new();
+    ah.update(b"animate_v2:");
     ah.update(solve_hash.as_bytes());
     if animate_src_glb.exists() {
         hash_file_into(&mut ah, &animate_src_glb)?;
@@ -1014,10 +1208,42 @@ pub fn run_build_pipeline(spec_path: &Path, opts: &BuildOptions) -> Result<Build
         });
     }
 
+    checkpoint(&cache_path, &cache, &stages, opts.dry_run, "animate")?;
+
+    // Check actual triangles on every bound export, including cached builds.
+    if !opts.dry_run
+        && spec
+            .layout
+            .as_ref()
+            .is_some_and(|l| l.spatial_revision.is_some())
+    {
+        let start = Instant::now();
+        let review = opts
+            .interpretation
+            .clone()
+            .unwrap_or_else(|| work_dir.join("spatial/interpretation.json"));
+        let audit = bluedraft_engine::spatial::audit(&review, &spec, &anim_glb_path)?;
+        let result = work_dir.join(format!("verify_spatial{depth_tag}.json"));
+        fs::write(&result, serde_json::to_string_pretty(&audit)?)?;
+        if !audit.passed {
+            bail!("spatial verification failed: {} missing supports, {} covered openings, {} filled unknowns. See {}",audit.missing_samples,audit.blocked,audit.filled_unknown,result.display());
+        }
+        stages.push(StageResult {
+            stage: "verify_spatial".into(),
+            status: "rebuilt".into(),
+            duration_ms: start.elapsed().as_millis() as u64,
+            hash: short_hash(&audit.revision),
+            output: rel_str(&work_dir, &result),
+            detail: format!(
+                "{} supports, {} open, {} unknown",
+                audit.expected_samples, audit.open_checks, audit.unknown_checks
+            ),
+        });
+    }
     // --- STAGE 10: VERIFY-TEX + GLTF_VALIDATOR ---
     let vtex_path = work_dir.join(format!("verify_tex{depth_tag}.json"));
     let mut th = Sha256::new();
-    th.update(b"vtex_v2:");
+    th.update(b"vtex_v3:");
     th.update(solve_hash.as_bytes());
     if anim_glb_path.exists() {
         hash_file_into(&mut th, &anim_glb_path)?;
@@ -1046,12 +1272,23 @@ pub fn run_build_pipeline(spec_path: &Path, opts: &BuildOptions) -> Result<Build
             detail: "would verify textures, macro legibility & gltf_validator".to_string(),
         });
     } else {
-        let rep = verify_textures(
+        // Both checks read the same finalized GLB. Reap the optional validator
+        // even if texture verification fails, before propagating either result.
+        let validator = Command::new("gltf_validator")
+            .args(["-o", "-m"])
+            .arg(&anim_glb_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn();
+        let textures = verify_textures(
             &anim_glb_path,
             &solved_tree,
             &spec.meta.budget,
             &spec.material_rules,
-        )?;
+        );
+        let validation = validator.and_then(|child| child.wait_with_output());
+        let rep = textures?;
         fs::write(&vtex_path, serde_json::to_string_pretty(&rep)?)?;
         if !rep.passed || (opts.strict && rep.p1_count > 0) {
             bail!(
@@ -1061,28 +1298,10 @@ pub fn run_build_pipeline(spec_path: &Path, opts: &BuildOptions) -> Result<Build
                 vtex_path
             );
         }
-        // Optional Khronos gltf_validator check if available on PATH
-        let mut val_note = String::new();
-        if let Ok(vo) = Command::new("gltf_validator")
-            .arg("-o")
-            .arg("-m")
-            .arg(&anim_glb_path)
-            .output()
-        {
-            if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&vo.stdout) {
-                let errs = val
-                    .pointer("/issues/numErrors")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0);
-                if errs > 0 {
-                    bail!(
-                        "gltf_validator reported {errs} error(s) on {:?}",
-                        anim_glb_path
-                    );
-                }
-                val_note = ", gltf_validator=0 err".to_string();
-            }
-        }
+        let val_note = match validation {
+            Ok(vo) => validator_result(&vo.stdout, vo.status.success(), &anim_glb_path)?,
+            Err(_) => ", gltf_validator unavailable",
+        };
         cache
             .stages
             .insert("verify_tex".to_string(), tex_hash.clone());
@@ -1170,6 +1389,19 @@ fn rel_str(base: &Path, p: &Path) -> Option<String> {
     Some(p.strip_prefix(base).unwrap_or(p).display().to_string())
 }
 
+fn validator_result(stdout: &[u8], success: bool, model: &Path) -> Result<&'static str> {
+    let report = serde_json::from_slice::<serde_json::Value>(stdout).ok();
+    let errors = report
+        .as_ref()
+        .and_then(|r| r.pointer("/issues/numErrors"))
+        .and_then(|n| n.as_u64());
+    match errors {
+        Some(0) if success => Ok(", gltf_validator=0 err"),
+        Some(n) if n > 0 => bail!("gltf_validator reported {n} error(s) on {:?}", model),
+        _ => Ok(", gltf_validator inconclusive"),
+    }
+}
+
 fn load_cache(path: &Path) -> BuildCacheFile {
     fs::read_to_string(path)
         .ok()
@@ -1180,6 +1412,32 @@ fn load_cache(path: &Path) -> BuildCacheFile {
         })
 }
 
+// Only already completed stages are reusable after an interrupted build.
+// Never turn a failed verification or a planned dry run into a cached pass.
+fn checkpoint(
+    path: &Path,
+    cache: &BuildCacheFile,
+    stages: &[StageResult],
+    dry_run: bool,
+    prefix: &str,
+) -> Result<()> {
+    if dry_run
+        || !stages
+            .iter()
+            .any(|s| s.stage.starts_with(prefix) && s.status == "rebuilt")
+    {
+        return Ok(());
+    }
+    let mut partial = cache.clone();
+    partial.stages.retain(|key, _| {
+        key == "policy"
+            || stages
+                .iter()
+                .any(|s| s.stage == *key && matches!(s.status.as_str(), "rebuilt" | "cached"))
+    });
+    save_cache(path, &partial)
+}
+
 fn save_cache(path: &Path, cache: &BuildCacheFile) -> Result<()> {
     let body = serde_json::to_string_pretty(cache)?;
     fs::write(path, body).map_err(|e| anyhow!("writing build cache {:?}: {e}", path))
@@ -1187,11 +1445,83 @@ fn save_cache(path: &Path, cache: &BuildCacheFile) -> Result<()> {
 
 fn hash_file_into(h: &mut Sha256, path: &Path) -> Result<()> {
     let bytes = fs::read(path).with_context(|| format!("hashing {:?}", path))?;
-    h.update(&(bytes.len() as u64).to_le_bytes());
-    h.update(&bytes);
+    if bytes.len() < 4 * HASH_LEAF {
+        h.update(&(bytes.len() as u64).to_le_bytes());
+        h.update(&bytes);
+    } else {
+        let workers = std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .min(16);
+        hash_large_file(h, &bytes, workers);
+    }
     Ok(())
+}
+
+// Internal build keys only. The public SHA-256 and file checksums stay intact.
+// Keep leaf boundaries and byte order constant across different CPU counts.
+const HASH_LEAF: usize = 512 * 1024;
+
+fn hash_large_file(h: &mut Sha256, bytes: &[u8], workers: usize) {
+    let mut leaves = vec![String::new(); bytes.len().div_ceil(HASH_LEAF)];
+    let per_worker = leaves.len().div_ceil(workers);
+    std::thread::scope(|scope| {
+        for (output, input) in leaves
+            .chunks_mut(per_worker)
+            .zip(bytes.chunks(per_worker * HASH_LEAF))
+        {
+            scope.spawn(move || {
+                for (digest, leaf) in output.iter_mut().zip(input.chunks(HASH_LEAF)) {
+                    *digest = sha256_hex(leaf);
+                }
+            });
+        }
+    });
+    // Impossible ordinary file length separates these entries from legacy keys.
+    h.update(&u64::MAX.to_le_bytes());
+    h.update(b"sha256-leaves-v1:");
+    h.update(&(bytes.len() as u64).to_le_bytes());
+    for digest in leaves {
+        h.update(digest.as_bytes());
+    }
 }
 
 fn short_hash(hex: &str) -> String {
     hex.chars().take(12).collect()
+}
+
+#[test]
+fn large_input_keys_preserve_order_and_tail_on_any_core_count() {
+    let digest = |bytes: &[u8], workers| {
+        let mut h = Sha256::new();
+        hash_large_file(&mut h, bytes, workers);
+        h.finish_hex()
+    };
+    let mut data = vec![0u8; HASH_LEAF * 2 + 1];
+    data[0] = 1;
+    let original = digest(&data, 1);
+    assert_eq!(original, digest(&data, 2));
+    assert_eq!(original, digest(&data, 16));
+    data.swap(0, HASH_LEAF);
+    let swapped = digest(&data, 2);
+    assert_ne!(original, swapped);
+    data[HASH_LEAF * 2] = 1;
+    assert_ne!(swapped, digest(&data, 2));
+}
+
+#[test]
+fn only_a_completed_validator_report_can_claim_zero_errors() {
+    let ok = br#"{"issues":{"numErrors":0}}"#;
+    let bad = br#"{"issues":{"numErrors":2}}"#;
+    let model = Path::new("test.glb");
+    assert!(validator_result(ok, true, model).unwrap().contains("0 err"));
+    assert!(validator_result(bad, false, model).is_err());
+    for (data, status) in [
+        (&ok[..], false),
+        (&b"{}"[..], true),
+        (&b"aborted"[..], false),
+    ] {
+        assert!(validator_result(data, status, model)
+            .unwrap()
+            .contains("inconclusive"));
+    }
 }

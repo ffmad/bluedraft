@@ -1,0 +1,166 @@
+{
+  "version": 1,
+  "title": "Lakeside station",
+  "terrain": {
+    "seed": 453,
+    "span": 110,
+    "cells": 192,
+    "datum": -1,
+    "relief": 5,
+    "frequency": 3.42,
+    "erosion": 4,
+    "crags": 0.42,
+    "peaks": [
+      {
+        "at": [
+          -40,
+          -25
+        ],
+        "rise": 18,
+        "size": [
+          28,
+          42
+        ]
+      },
+      {
+        "at": [
+          34,
+          -41
+        ],
+        "rise": 9,
+        "size": [
+          43,
+          21
+        ]
+      },
+      {
+        "at": [
+          12,
+          31
+        ],
+        "rise": 7,
+        "size": [
+          17,
+          35
+        ]
+      }
+    ]
+  },
+  "paths": [
+    {
+      "id": "Shore road",
+      "kind": "road",
+      "width": 5,
+      "shoulder": 7,
+      "crown": 0.042,
+      "points": [
+        [
+          -24,
+          3.2,
+          54
+        ],
+        [
+          -21,
+          3,
+          32
+        ],
+        [
+          -13,
+          2.4,
+          12
+        ],
+        [
+          -4,
+          2.2,
+          -6
+        ],
+        [
+          17,
+          2.2,
+          -23
+        ]
+      ]
+    }
+  ],
+  "pads": [
+    {
+      "at": [
+        17,
+        2.2,
+        -23
+      ],
+      "size": [
+        21,
+        15
+      ],
+      "feather": 4,
+      "hardscape": true
+    }
+  ],
+  "strokes": [
+    {
+      "op": "rock",
+      "radius": 8,
+      "strength": 1,
+      "points": [
+        [
+          -40,
+          -30
+        ],
+        [
+          -37,
+          -18
+        ]
+      ]
+    }
+  ],
+  "scatter": {
+    "rocks": 124,
+    "trees": 71,
+    "grass": 482,
+    "gap": 1.1
+  },
+  "stage": {
+    "climate": {
+      "water": 0,
+      "range": 0.29,
+      "wind": 0.32,
+      "hour": 16.6,
+      "azimuth": 301,
+      "clouds": 0.26,
+      "fog": 0.29,
+      "mist": 0.15
+    },
+    "start": "Overview",
+    "views": [
+      {
+        "label": "Overview",
+        "eye": [
+          48,
+          29,
+          58
+        ],
+        "target": [
+          -6,
+          1,
+          2
+        ],
+        "fov": 50
+      },
+      {
+        "label": "Road",
+        "eye": [
+          -20.2,
+          4.9,
+          30
+        ],
+        "target": [
+          -12,
+          3,
+          12
+        ],
+        "fov": 54
+      }
+    ]
+  }
+}

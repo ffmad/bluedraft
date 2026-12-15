@@ -22,6 +22,12 @@ pub struct DetectedFeature {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReferenceProfile {
+    /// Only explicitly supplied axes establish scale. Legacy 2D traces
+    /// lack this information and must be treated as relative.
+    #[serde(default)]
+    pub width_anchored: bool,
+    #[serde(default)]
+    pub height_anchored: bool,
     pub source_path: String,
     pub source_kind: String,
     #[serde(default = "default_view_front")]
@@ -61,6 +67,14 @@ pub fn trace_image(
     extract_contour: bool,
     debug_png_out: Option<&Path>,
 ) -> Result<ReferenceProfile> {
+    for length in [anchor_width, anchor_height, assumed_depth]
+        .into_iter()
+        .flatten()
+    {
+        if !length.is_finite() || length <= 0. {
+            bail!("dimensions must be positive and finite");
+        }
+    }
     let img = image::open(path).with_context(|| format!("failed to open image {:?}", path))?;
     let (w, h) = img.dimensions();
     if w < 16 || h < 16 {
@@ -280,12 +294,12 @@ pub fn trace_image(
     };
 
     // Detect localized interior features:
-    // 1. High-brightness / saturated emissive indicator (e.g. LED pill)
+    // 1. High-brightness / saturated region (unverified geometric highlight; never assumed to be an LED)
     // 2. Centered seam scoop / thumb notch along parting seam
     let mut features = Vec::new();
     let cx_px = 0.5 * (x0 as f64 + x1 as f64);
 
-    if let Some(led) = detect_emissive_blob(
+    if let Some(region) = detect_bright_region(
         &rgba,
         &mask,
         w,
@@ -297,7 +311,7 @@ pub fn trace_image(
         units_per_px_x,
         units_per_px_y,
     ) {
-        features.push(led);
+        features.push(region);
     }
     if let Some(sy) = best_seam_row {
         if let Some(scoop) = detect_seam_scoop(
@@ -351,6 +365,8 @@ pub fn trace_image(
 
     Ok(ReferenceProfile {
         source_path: path.display().to_string(),
+        width_anchored: anchor_width.is_some(),
+        height_anchored: anchor_height.is_some(),
         source_kind: "image_2d".to_string(),
         view: view.to_ascii_lowercase(),
         units,
@@ -387,6 +403,8 @@ pub fn trace_mesh(path: &Path, units: Units, slices: usize) -> Result<ReferenceP
     let stations = extract_z_stations(&meshes, slices.max(5));
     Ok(ReferenceProfile {
         source_path: path.display().to_string(),
+        width_anchored: true,
+        height_anchored: true,
         source_kind: "mesh_3d".to_string(),
         view: "mesh_3d".to_string(),
         units,
@@ -410,6 +428,14 @@ pub fn trace_mesh(path: &Path, units: Units, slices: usize) -> Result<ReferenceP
 
 /// Generate a starter `BlueprintSpec` skeleton from a `ReferenceProfile`.
 pub fn starter_blueprint_from_profile(name: &str, profile: &ReferenceProfile) -> BlueprintSpec {
+    let mesh = profile.source_kind == "mesh_3d";
+    let provenance = |supported| {
+        if supported {
+            Provenance::Measured
+        } else {
+            Provenance::Inferred
+        }
+    };
     let depth = profile
         .depth
         .unwrap_or_else(|| round3(profile.height * 0.54));
@@ -426,7 +452,7 @@ pub fn starter_blueprint_from_profile(name: &str, profile: &ReferenceProfile) ->
             initial: None,
             min: None,
             max: None,
-            provenance: Provenance::Measured,
+            provenance: provenance(mesh || profile.width_anchored),
             note: Some("Outer width traced from reference".to_string()),
         }),
     );
@@ -437,7 +463,7 @@ pub fn starter_blueprint_from_profile(name: &str, profile: &ReferenceProfile) ->
             initial: None,
             min: None,
             max: None,
-            provenance: Provenance::Measured,
+            provenance: provenance(mesh || profile.height_anchored),
             note: Some("Outer height traced from reference".to_string()),
         }),
     );
@@ -448,7 +474,7 @@ pub fn starter_blueprint_from_profile(name: &str, profile: &ReferenceProfile) ->
             initial: None,
             min: None,
             max: None,
-            provenance: if profile.depth.is_some() {
+            provenance: if mesh && profile.depth.is_some() {
                 Provenance::Measured
             } else {
                 Provenance::Inferred
@@ -474,7 +500,7 @@ pub fn starter_blueprint_from_profile(name: &str, profile: &ReferenceProfile) ->
             initial: None,
             min: None,
             max: None,
-            provenance: Provenance::Measured,
+            provenance: Provenance::Inferred,
             note: Some("Outer corner fillet radius".to_string()),
         }),
     );
@@ -488,7 +514,7 @@ pub fn starter_blueprint_from_profile(name: &str, profile: &ReferenceProfile) ->
                 initial: None,
                 min: None,
                 max: None,
-                provenance: Provenance::Measured,
+                provenance: Provenance::Inferred,
                 note: Some("Detected horizontal parting seam height".to_string()),
             }),
         );
@@ -524,7 +550,7 @@ pub fn starter_blueprint_from_profile(name: &str, profile: &ReferenceProfile) ->
             explode_vec: [0.0, -10.0, 0.0],
             parent: None,
             mesh_patterns: vec!["lower_shell*".to_string()],
-            provenance: Provenance::Measured,
+            provenance: Provenance::Inferred,
             inside_envelope: Some(false),
             min_bevel: Some(0.5),
         });
@@ -560,7 +586,7 @@ pub fn starter_blueprint_from_profile(name: &str, profile: &ReferenceProfile) ->
             explode_vec: [0.0, 18.0, 0.0],
             parent: None,
             mesh_patterns: vec!["upper_lid*".to_string()],
-            provenance: Provenance::Measured,
+            provenance: Provenance::Inferred,
             inside_envelope: Some(false),
             min_bevel: Some(0.5),
         });
@@ -597,7 +623,7 @@ pub fn starter_blueprint_from_profile(name: &str, profile: &ReferenceProfile) ->
             explode_vec: [0.0, 0.0, 0.0],
             parent: None,
             mesh_patterns: vec!["*shell*".to_string()],
-            provenance: Provenance::Measured,
+            provenance: Provenance::Inferred,
             inside_envelope: Some(false),
             min_bevel: Some(0.5),
         });
@@ -610,8 +636,10 @@ pub fn starter_blueprint_from_profile(name: &str, profile: &ReferenceProfile) ->
             units: profile.units,
             description: format!("Traced starter blueprint from {}", profile.source_path),
             budget: Default::default(),
+            evidence: None,
         },
         envelope: EnvelopeSpec {
+            implicit: false,
             source: Some(profile.source_path.clone()),
             shape: if profile.loft_stations.is_empty() {
                 "rounded_box".to_string()
@@ -659,6 +687,10 @@ pub fn starter_blueprint_from_profile(name: &str, profile: &ReferenceProfile) ->
         sim: None,
         build: None,
         lighting: None,
+        landmarks: Vec::new(),
+        zones: Vec::new(),
+        coat: None,
+        layout: None,
     }
 }
 
@@ -900,7 +932,7 @@ fn sample_zone_median(
     [rs[mid], gs[mid], bs[mid]]
 }
 
-fn detect_emissive_blob(
+fn detect_bright_region(
     rgba: &image::RgbaImage,
     mask: &[bool],
     w: u32,
@@ -912,7 +944,8 @@ fn detect_emissive_blob(
     upx: f64,
     upy: f64,
 ) -> Option<DetectedFeature> {
-    // Look for bright warm/colored pixels inside inner 70% of object
+    // Look for bright colored pixels inside inner 70% of object; report strictly as
+    // an unverified bright region without assuming emissive LED identity or confidence.
     let pad_x = ((x1 - x0) as f64 * 0.15) as u32;
     let pad_y = ((y1 - y0) as f64 * 0.12) as u32;
     let mut lx0 = x1;
@@ -950,11 +983,11 @@ fn detect_emissive_blob(
         let fcx = (0.5 * (lx0 as f64 + lx1 as f64) - cx_px) * upx;
         let fcy = (y1 as f64 - 0.5 * (ly0 as f64 + ly1 as f64)) * upy;
         Some(DetectedFeature {
-            kind: "emissive_indicator".to_string(),
-            label: "Status LED Pill".to_string(),
+            kind: "bright_region".to_string(),
+            label: "Unverified Bright Region".to_string(),
             center: [round3(fcx), round3(fcy)],
             size: [round3(bw), round3(bh)],
-            confidence: 0.92,
+            confidence: 0.0,
         })
     } else {
         None
@@ -1145,5 +1178,21 @@ mod tests {
         for y in [3, 20] {
             assert!(detect_seam_scoop(&pixels, 800, 2, 797, y, 22, 400.0, 1.0, 1.0).is_none());
         }
+    }
+
+    #[test]
+    fn bright_region_does_not_assert_led_identity_or_hardcoded_confidence() {
+        let mut pixels = image::RgbaImage::from_pixel(100, 100, image::Rgba([40, 40, 40, 255]));
+        for y in 44..52 {
+            for x in 42..58 {
+                pixels.put_pixel(x, y, image::Rgba([255, 245, 160, 255]));
+            }
+        }
+        let mask = vec![true; 100 * 100];
+        let feat = detect_bright_region(&pixels, &mask, 100, 10, 10, 90, 90, 50.0, 1.0, 1.0)
+            .expect("bright region detected");
+        assert_eq!(feat.kind, "bright_region");
+        assert!(!feat.label.to_ascii_lowercase().contains("led"));
+        assert_eq!(feat.confidence, 0.0);
     }
 }

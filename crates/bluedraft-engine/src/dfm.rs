@@ -7,9 +7,10 @@
 //!   3. Radial mated-bore / sliding clearance between articulated joint parts and enclosure housings
 //!   4. Optional per-part 3D scalar heatmap points for live `Stage3D.vue` DFM visualization
 
-use crate::mesh::{glob_matches, load_glb_meshes, meshes_min_distance, TriMesh};
+use crate::mesh::{glob_matches, meshes_min_distance, TriMesh};
 use crate::schema::{DetailLevel, JointKind, MaterialClass, PartRole};
 use crate::solve::SolvedBlueprint;
+use crate::verify_cache::{CachedBorePair, CachedMeshDfm, VerifyMeshCache};
 use anyhow::{bail, Result};
 use glam::DVec3;
 use serde::{Deserialize, Serialize};
@@ -182,10 +183,15 @@ pub struct BoreClearanceMetric {
 pub struct DfmReport {
     pub schema_version: String,
     pub glb_path: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub glb_sha256: String,
     pub blueprint_name: String,
     pub process: String,
     pub thresholds: DfmThresholds,
     pub parts_analyzed: usize,
+    /// Explicit opt-outs by solved part ID. Expanded slots do not count as leaves.
+    #[serde(default)]
+    pub excluded_parts: Vec<String>,
     pub parts: Vec<PartDfmMetric>,
     pub bore_clearances: Vec<BoreClearanceMetric>,
     pub hotspots: Vec<DfmHotspot>,
@@ -219,7 +225,27 @@ pub fn run_dfm_check(
     opts: &DfmOptions,
 ) -> Result<DfmReport> {
     // Load GLB meshes directly in millimeters for manufacturing tolerances
-    let meshes = load_glb_meshes(glb_path, 1000.0)?;
+    let (meshes, glb_sha256) = crate::gltf_input::verified_meshes(glb_path, 1000.0)?;
+    run_dfm_check_meshes(
+        &glb_path.display().to_string(),
+        &glb_sha256,
+        &meshes,
+        solved,
+        opts,
+        None,
+    )
+}
+
+/// In-memory entrypoint sharing already-parsed millimeter `TriMesh`es (+ BVHs)
+/// and an optional content-addressed per-mesh verification cache.
+pub fn run_dfm_check_meshes(
+    glb_label: &str,
+    glb_sha256: &str,
+    meshes: &[TriMesh],
+    solved: &SolvedBlueprint,
+    opts: &DfmOptions,
+    mut cache: Option<&mut VerifyMeshCache>,
+) -> Result<DfmReport> {
     let min_wall_mm = opts
         .min_wall_mm
         .unwrap_or_else(|| opts.process.default_min_wall_mm());
@@ -232,6 +258,11 @@ pub fn run_dfm_check(
     let max_bore_gap_mm = opts
         .max_bore_gap_mm
         .unwrap_or_else(|| opts.process.default_max_bore_gap_mm());
+    let mesh_hashes: Vec<String> = if cache.is_some() {
+        meshes.iter().map(TriMesh::content_sha256).collect()
+    } else {
+        Vec::new()
+    };
 
     // Map each mesh to its deepest leaf SolvedPart
     let mut mesh_to_part: Vec<Option<usize>> = vec![None; meshes.len()];
@@ -266,146 +297,57 @@ pub fn run_dfm_check(
     for (mi, m) in meshes.iter().enumerate() {
         let bp_part = mesh_to_part[mi].map(|pi| &solved.parts[pi]);
         let role = bp_part.map(|p| p.role);
+        if role == Some(PartRole::NonManufactured) {
+            continue;
+        }
         let mat_class = bp_part.map(|p| p.material_class);
 
-        let area_mm2 = m.surface_area();
-        let vol_mm3 = m.signed_volume().abs();
-        let span_mm = m.aabb.size().length().max(1.0);
-
-        let step = (m.tris.len() / opts.max_samples_per_part.max(64)).max(1);
-        let mut wall_samples: Vec<(f64, f64, DVec3, DVec3)> = Vec::new(); // (wall_mm, face_area, pos, normal)
-        let mut heatmap_samples: Vec<HeatmapSample> = Vec::new();
-        let mut measured_area = 0.0_f64;
-        let mut thin_area = 0.0_f64;
-        let mut thinnest: Option<(f64, DVec3, DVec3)> = None;
-
-        for ti in (0..m.tris.len()).step_by(step) {
-            let t = m.tris[ti];
-            let v0 = m.verts[t[0]];
-            let v1 = m.verts[t[1]];
-            let v2 = m.verts[t[2]];
-            let cross = (v1 - v0).cross(v2 - v0);
-            let f_area = 0.5 * cross.length();
-            if f_area < 1e-4 {
-                continue;
+        let dfm_receipt = if let Some(c) = cache.as_deref_mut() {
+            let key = format!(
+                "{}:{}:{:016x}:{:016x}:{}",
+                mesh_hashes[mi],
+                opts.max_samples_per_part,
+                min_wall_mm.to_bits(),
+                overhang_dot_thresh.to_bits(),
+                u8::from(opts.include_heatmap)
+            );
+            if let Some(hit) = c.mesh_dfm.get(&key) {
+                c.hits += 1;
+                hit.clone()
+            } else {
+                c.misses += 1;
+                let computed = compute_mesh_dfm_receipt(
+                    m,
+                    opts.max_samples_per_part,
+                    min_wall_mm,
+                    overhang_dot_thresh,
+                    opts.include_heatmap,
+                );
+                c.mesh_dfm.insert(key, computed.clone());
+                computed
             }
-            let n = cross.normalize_or_zero();
-            let centroid = (v0 + v1 + v2) / 3.0;
-            let orig = centroid - n * 0.015;
-            let mut local_wall: Option<f64> = None;
-
-            if let Some((hit_t, _hit_ti, hit_n)) = m.raycast(orig, -n, span_mm * 1.1) {
-                // Only count true opposing wall faces (excludes grazing internal corners/bevels)
-                if hit_n.dot(n) < -0.55 && hit_t > 0.04 {
-                    let w_mm = hit_t + 0.015;
-                    local_wall = Some(w_mm);
-                    measured_area += f_area;
-                    if w_mm < min_wall_mm {
-                        thin_area += f_area;
-                    }
-                    if thinnest.map(|x| w_mm < x.0).unwrap_or(true) {
-                        thinnest = Some((w_mm, centroid, n));
-                    }
-                    wall_samples.push((w_mm, f_area, centroid, n));
-                }
-            }
-
-            if opts.include_heatmap {
-                let ov_deg = (-n.dot(DVec3::Y))
-                    .clamp(-1.0, 1.0)
-                    .asin()
-                    .to_degrees()
-                    .max(0.0);
-                heatmap_samples.push(HeatmapSample {
-                    pos_mm: [round3(centroid.x), round3(centroid.y), round3(centroid.z)],
-                    normal: [round3(n.x), round3(n.y), round3(n.z)],
-                    wall_mm: local_wall.map(round3),
-                    overhang_deg: round3(ov_deg),
-                });
-            }
-        }
-
-        wall_samples.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-        let (min_w, p05_w, med_w) = if !wall_samples.is_empty() {
-            let n = wall_samples.len();
-            (
-                Some(wall_samples[0].0),
-                Some(wall_samples[(n as f64 * 0.05) as usize].0),
-                Some(wall_samples[n / 2].0),
+        } else {
+            compute_mesh_dfm_receipt(
+                m,
+                opts.max_samples_per_part,
+                min_wall_mm,
+                overhang_dot_thresh,
+                opts.include_heatmap,
             )
-        } else {
-            (None, None, None)
         };
-        let thin_pct = if measured_area > 1e-6 {
-            (thin_area / measured_area) * 100.0
-        } else {
-            0.0
-        };
-
-        // Evaluate 6 cardinal build-plate orientations for printability
-        let mut orient_scores: Vec<OrientationScore> = Vec::with_capacity(6);
-        for (label, up) in CARDINAL_AXES {
-            let mut h_min = f64::INFINITY;
-            let mut h_max = f64::NEG_INFINITY;
-            for &v in &m.verts {
-                let h = v.dot(up);
-                h_min = h_min.min(h);
-                h_max = h_max.max(h);
-            }
-            let mut ov_area = 0.0_f64;
-            let mut bed_area = 0.0_f64;
-            let mut tot_area = 0.0_f64;
-            for t in &m.tris {
-                let v0 = m.verts[t[0]];
-                let v1 = m.verts[t[1]];
-                let v2 = m.verts[t[2]];
-                let cross = (v1 - v0).cross(v2 - v0);
-                let fa = 0.5 * cross.length();
-                if fa < 1e-6 {
-                    continue;
-                }
-                tot_area += fa;
-                let n = cross.normalize_or_zero();
-                let c_h = ((v0 + v1 + v2) / 3.0).dot(up);
-                let dn = n.dot(up);
-                if c_h <= h_min + 0.35 && dn < -0.85 {
-                    bed_area += fa;
-                } else if c_h > h_min + 0.40 && dn < overhang_dot_thresh {
-                    ov_area += fa;
-                }
-            }
-            let ov_pct = if tot_area > 1e-6 {
-                (ov_area / tot_area) * 100.0
-            } else {
-                0.0
-            };
-            let bed_pct = if tot_area > 1e-6 {
-                (bed_area / tot_area) * 100.0
-            } else {
-                0.0
-            };
-            orient_scores.push(OrientationScore {
-                up_axis: label.to_string(),
-                overhang_area_pct: ov_pct,
-                bed_contact_pct: bed_pct,
-                height_mm: (h_max - h_min).max(0.0),
-            });
-        }
-        let standing_ov_pct = orient_scores[0].overhang_area_pct;
-        let best_orient = orient_scores
-            .iter()
-            .min_by(|a, b| {
-                a.overhang_area_pct
-                    .partial_cmp(&b.overhang_area_pct)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-                    .then_with(|| {
-                        b.bed_contact_pct
-                            .partial_cmp(&a.bed_contact_pct)
-                            .unwrap_or(std::cmp::Ordering::Equal)
-                    })
-            })
-            .cloned()
-            .unwrap();
+        let area_mm2 = dfm_receipt.area_mm2;
+        let vol_mm3 = dfm_receipt.vol_mm3;
+        let wall_sample_count = dfm_receipt.wall_sample_count;
+        let min_w = dfm_receipt.min_w;
+        let p05_w = dfm_receipt.p05_w;
+        let med_w = dfm_receipt.med_w;
+        let thin_pct = dfm_receipt.thin_pct;
+        let thinnest = dfm_receipt
+            .thinnest
+            .map(|(w, p, n)| (w, DVec3::from_array(p), DVec3::from_array(n)));
+        let standing_ov_pct = dfm_receipt.standing_ov_pct;
+        let best_orient = dfm_receipt.best_orient;
+        let heatmap_samples = dfm_receipt.heatmap_samples;
 
         // Gate manufacturable structural/enclosure/mechanical parts (skip optical lenses, LEDs, fasteners, thin decals, PCBs, batteries, and miniature COTS port receptacles <18mm)
         let aabb_sz = m.aabb.size();
@@ -491,7 +433,7 @@ pub fn run_dfm_check(
             tris: m.tris.len(),
             volume_cm3: round3(vol_mm3 / 1000.0),
             surface_area_cm2: round3(area_mm2 / 100.0),
-            wall_samples: wall_samples.len(),
+            wall_samples: wall_sample_count,
             min_wall_mm: min_w.map(round3),
             p05_wall_mm: p05_w.map(round3),
             median_wall_mm: med_w.map(round3),
@@ -552,6 +494,7 @@ pub fn run_dfm_check(
                     PartRole::ShellOuter
                         | PartRole::ShellLid
                         | PartRole::Removable
+                        | PartRole::NonManufactured
                         | PartRole::Internal
                 ) {
                     continue;
@@ -566,17 +509,59 @@ pub fn run_dfm_check(
                 if !moving.aabb.expanded_by(2.5).overlaps(&housing.aabb) {
                     continue;
                 }
-                let min_dist = meshes_min_distance(moving, housing, 3.0);
-                // Measure radial bore clearance around the joint's motion axis at the control's exterior plane
-                let radial_gap = if axis.length_squared() > 0.5
+                let wants_radial = axis.length_squared() > 0.5
                     && matches!(
                         joint.kind,
                         JointKind::Slide | JointKind::Spin | JointKind::Screw
-                    ) {
-                    measure_radial_bore_gap(moving, housing, axis)
+                    );
+                let bore = if let Some(c) = cache.as_deref_mut() {
+                    let extra = if wants_radial {
+                        format!(
+                            "r:{:016x}:{:016x}:{:016x}",
+                            axis.x.to_bits(),
+                            axis.y.to_bits(),
+                            axis.z.to_bits()
+                        )
+                    } else {
+                        "n".to_string()
+                    };
+                    let key = VerifyMeshCache::ordered_pair_key(
+                        &mesh_hashes[mi],
+                        &mesh_hashes[hi],
+                        &extra,
+                    );
+                    if let Some(hit) = c.bore_pair.get(&key) {
+                        c.hits += 1;
+                        hit.clone()
+                    } else {
+                        c.misses += 1;
+                        let min_dist = meshes_min_distance(moving, housing, 3.0);
+                        let radial_gap = if wants_radial {
+                            measure_radial_bore_gap(moving, housing, axis)
+                        } else {
+                            None
+                        };
+                        let val = CachedBorePair {
+                            min_dist,
+                            radial_gap,
+                        };
+                        c.bore_pair.insert(key, val.clone());
+                        val
+                    }
                 } else {
-                    None
+                    let min_dist = meshes_min_distance(moving, housing, 3.0);
+                    let radial_gap = if wants_radial {
+                        measure_radial_bore_gap(moving, housing, axis)
+                    } else {
+                        None
+                    };
+                    CachedBorePair {
+                        min_dist,
+                        radial_gap,
+                    }
                 };
+                let min_dist = bore.min_dist;
+                let radial_gap = bore.radial_gap;
 
                 let status = if let Some(rg) = radial_gap {
                     if rg < min_gap_mm {
@@ -650,7 +635,8 @@ pub fn run_dfm_check(
 
     Ok(DfmReport {
         schema_version: "bluedraft.dfm.v1".to_string(),
-        glb_path: glb_path.display().to_string(),
+        glb_path: glb_label.to_string(),
+        glb_sha256: glb_sha256.to_string(),
         blueprint_name: solved.name.clone(),
         process: opts.process.label().to_string(),
         thresholds: DfmThresholds {
@@ -660,6 +646,14 @@ pub fn run_dfm_check(
             max_bore_gap_mm: round3(max_bore_gap_mm),
         },
         parts_analyzed: part_metrics.len(),
+        excluded_parts: solved
+            .parts
+            .iter()
+            .filter(|p| {
+                p.detail_level != DetailLevel::Expanded && p.role == PartRole::NonManufactured
+            })
+            .map(|p| p.id.clone())
+            .collect(),
         parts: part_metrics,
         bore_clearances,
         hotspots,
@@ -734,6 +728,165 @@ fn measure_radial_bore_gap(moving: &TriMesh, housing: &TriMesh, axis: DVec3) -> 
         }
     }
     best_slice_gap
+}
+
+fn compute_mesh_dfm_receipt(
+    m: &TriMesh,
+    max_samples_per_part: usize,
+    min_wall_mm: f64,
+    overhang_dot_thresh: f64,
+    include_heatmap: bool,
+) -> CachedMeshDfm {
+    let area_mm2 = m.surface_area();
+    let vol_mm3 = m.signed_volume().abs();
+    let span_mm = m.aabb.size().length().max(1.0);
+
+    let step = (m.tris.len() / max_samples_per_part.max(64)).max(1);
+    let mut wall_samples: Vec<(f64, f64, DVec3, DVec3)> = Vec::new();
+    let mut heatmap_samples: Vec<HeatmapSample> = Vec::new();
+    let mut measured_area = 0.0_f64;
+    let mut thin_area = 0.0_f64;
+    let mut thinnest: Option<(f64, [f64; 3], [f64; 3])> = None;
+
+    for ti in (0..m.tris.len()).step_by(step) {
+        let t = m.tris[ti];
+        let v0 = m.verts[t[0]];
+        let v1 = m.verts[t[1]];
+        let v2 = m.verts[t[2]];
+        let cross = (v1 - v0).cross(v2 - v0);
+        let f_area = 0.5 * cross.length();
+        if f_area < 1e-4 {
+            continue;
+        }
+        let n = cross.normalize_or_zero();
+        let centroid = (v0 + v1 + v2) / 3.0;
+        let orig = centroid - n * 0.015;
+        let mut local_wall: Option<f64> = None;
+
+        if let Some((hit_t, _hit_ti, hit_n)) = m.raycast(orig, -n, span_mm * 1.1) {
+            if hit_n.dot(n) < -0.55 && hit_t > 0.04 {
+                let w_mm = hit_t + 0.015;
+                local_wall = Some(w_mm);
+                measured_area += f_area;
+                if w_mm < min_wall_mm {
+                    thin_area += f_area;
+                }
+                if thinnest.map(|x| w_mm < x.0).unwrap_or(true) {
+                    thinnest = Some((w_mm, centroid.to_array(), n.to_array()));
+                }
+                wall_samples.push((w_mm, f_area, centroid, n));
+            }
+        }
+
+        if include_heatmap {
+            let ov_deg = (-n.dot(DVec3::Y))
+                .clamp(-1.0, 1.0)
+                .asin()
+                .to_degrees()
+                .max(0.0);
+            heatmap_samples.push(HeatmapSample {
+                pos_mm: [round3(centroid.x), round3(centroid.y), round3(centroid.z)],
+                normal: [round3(n.x), round3(n.y), round3(n.z)],
+                wall_mm: local_wall.map(round3),
+                overhang_deg: round3(ov_deg),
+            });
+        }
+    }
+
+    wall_samples.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    let (min_w, p05_w, med_w) = if !wall_samples.is_empty() {
+        let n = wall_samples.len();
+        (
+            Some(wall_samples[0].0),
+            Some(wall_samples[(n as f64 * 0.05) as usize].0),
+            Some(wall_samples[n / 2].0),
+        )
+    } else {
+        (None, None, None)
+    };
+    let thin_pct = if measured_area > 1e-6 {
+        (thin_area / measured_area) * 100.0
+    } else {
+        0.0
+    };
+
+    let mut orient_scores: Vec<OrientationScore> = Vec::with_capacity(6);
+    for (label, up) in CARDINAL_AXES {
+        let mut h_min = f64::INFINITY;
+        let mut h_max = f64::NEG_INFINITY;
+        for &v in &m.verts {
+            let h = v.dot(up);
+            h_min = h_min.min(h);
+            h_max = h_max.max(h);
+        }
+        let mut ov_area = 0.0_f64;
+        let mut bed_area = 0.0_f64;
+        let mut tot_area = 0.0_f64;
+        for t in &m.tris {
+            let v0 = m.verts[t[0]];
+            let v1 = m.verts[t[1]];
+            let v2 = m.verts[t[2]];
+            let cross = (v1 - v0).cross(v2 - v0);
+            let fa = 0.5 * cross.length();
+            if fa < 1e-6 {
+                continue;
+            }
+            tot_area += fa;
+            let n = cross.normalize_or_zero();
+            let c_h = ((v0 + v1 + v2) / 3.0).dot(up);
+            let dn = n.dot(up);
+            if c_h <= h_min + 0.35 && dn < -0.85 {
+                bed_area += fa;
+            } else if c_h > h_min + 0.40 && dn < overhang_dot_thresh {
+                ov_area += fa;
+            }
+        }
+        let ov_pct = if tot_area > 1e-6 {
+            (ov_area / tot_area) * 100.0
+        } else {
+            0.0
+        };
+        let bed_pct = if tot_area > 1e-6 {
+            (bed_area / tot_area) * 100.0
+        } else {
+            0.0
+        };
+        orient_scores.push(OrientationScore {
+            up_axis: label.to_string(),
+            overhang_area_pct: ov_pct,
+            bed_contact_pct: bed_pct,
+            height_mm: (h_max - h_min).max(0.0),
+        });
+    }
+    let standing_ov_pct = orient_scores[0].overhang_area_pct;
+    let best_orient = orient_scores
+        .iter()
+        .min_by(|a, b| {
+            a.overhang_area_pct
+                .partial_cmp(&b.overhang_area_pct)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| {
+                    b.bed_contact_pct
+                        .partial_cmp(&a.bed_contact_pct)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+        })
+        .cloned()
+        .unwrap();
+
+    CachedMeshDfm {
+        area_mm2,
+        vol_mm3,
+        wall_sample_count: wall_samples.len(),
+        min_w,
+        p05_w,
+        med_w,
+        thin_pct,
+        thinnest,
+        standing_ov_pct,
+        best_orient,
+        heatmap_samples,
+    }
 }
 
 fn round3(v: f64) -> f64 {

@@ -13,6 +13,7 @@ glam.workspace = true
 image.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+toml.workspace = true
 bluedraft-engine.workspace = true
 bluedraft-project.workspace = true
 bluedraft-toolchain.workspace = true

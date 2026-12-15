@@ -8,6 +8,7 @@ license-file.workspace = true
 repository.workspace = true
 
 [dependencies]
+bluedraft-spatial.workspace = true
 anyhow.workspace = true
 base64.workspace = true
 glam.workspace = true

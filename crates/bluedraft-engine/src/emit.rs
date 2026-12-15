@@ -391,7 +391,7 @@ pub fn emit_blueprint_svg(solved: &SolvedBlueprint) -> String {
     svg
 }
 
-/// Emit a portable standalone interactive Three.js HTML viewer with live Joint Open/Close sliders,
+/// Emit an interactive WebGPU HTML viewer (Three.js modules from jsDelivr) with live Joint Open/Close sliders,
 /// X-Ray Cutaway, Exploded View slider, and 2D Blueprint inspector.
 pub fn emit_interactive_html(
     solved: &SolvedBlueprint,
@@ -405,7 +405,7 @@ pub fn emit_interactive_html(
         )
     })?;
     let glb_b64 = base64::engine::general_purpose::STANDARD.encode(&glb_bytes);
-    let bp_json = serde_json::to_string(solved)?;
+    let bp_json = serde_json::to_string(solved)?.replace('<', "\\u003c");
     let svg_b64 = base64::engine::general_purpose::STANDARD.encode(svg_content.as_bytes());
 
     let html = format!(
@@ -418,7 +418,8 @@ pub fn emit_interactive_html(
 <style>
   * {{ box-sizing: border-box; margin: 0; padding: 0; }}
   body {{ background: #0b1320; color: #e2ecf8; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; display: flex; height: 100vh; overflow: hidden; }}
-  #viewport {{ flex: 1; position: relative; }}
+  #viewport {{ flex: 1; position: relative; min-width: 0; min-height: 0; }}
+  #viewport canvas {{ display: block; }}
   #sidebar {{ width: 390px; background: #0f1b2d; border-left: 1px solid #243b5a; display: flex; flex-direction: column; overflow-y: auto; padding: 16px; gap: 14px; }}
   h1 {{ font-size: 14px; color: #7ec8ff; letter-spacing: 0.08em; }}
   .badge {{ display: inline-block; padding: 2px 7px; border-radius: 4px; font-size: 11px; font-weight: bold; }}
@@ -436,19 +437,20 @@ pub fn emit_interactive_html(
   .stat-grid {{ display: grid; grid-template-columns: 1fr 1fr; gap: 6px; font-size: 11px; }}
   .stat {{ background: #0d1828; padding: 6px 8px; border-radius: 5px; border: 1px solid #1e334d; }}
   .stat span {{ display: block; color: #7fa2c7; font-size: 10px; }}
-  #hud {{ position: absolute; left: 16px; bottom: 16px; background: rgba(11,19,32,0.85); border: 1px solid #243b5a; padding: 8px 12px; border-radius: 8px; font-size: 11px; color: #9ec5e8; pointer-events: none; }}
+  #hud {{ z-index: 1; position: absolute; left: 16px; bottom: 16px; background: rgba(11,19,32,0.85); border: 1px solid #243b5a; padding: 8px 12px; border-radius: 8px; font-size: 11px; color: #9ec5e8; pointer-events: none; }}
+  @media (max-width: 720px) {{ body {{ flex-direction: column; }} #sidebar {{ width: 100%; max-height: 44vh; }} }}
 </style>
 <script type="importmap">
 {{
   "imports": {{
-    "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
-    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+    "three": "https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.webgpu.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.187.0/examples/jsm/"
   }}
 }}
 </script>
 </head>
 <body>
-<div id="viewport"><div id="hud">Drag to Orbit · Scroll to Zoom · Right-Drag to Pan</div></div>
+<div id="viewport"><div id="hud" role="status">Opening WebGPU inspector…</div></div>
 <aside id="sidebar">
   <div>
     <h1>BLUEDRAFT // {title}</h1>
@@ -483,17 +485,34 @@ pub fn emit_interactive_html(
   </div>
 </aside>
 <script type="module">
-import * as THREE from 'three';
-import {{ OrbitControls }} from 'three/addons/controls/OrbitControls.js';
-import {{ GLTFLoader }} from 'three/addons/loaders/GLTFLoader.js';
-import {{ RoomEnvironment }} from 'three/addons/environments/RoomEnvironment.js';
+const hud = document.getElementById("hud");
+const controlsCard = document.querySelector("#sidebar .card");
+controlsCard.inert = true;
+const gpuNeeded = "WebGPU is unavailable. Use HTTPS or localhost and a WebGPU-enabled browser with hardware acceleration.";
+async function openInspector() {{
+  if (!window.isSecureContext || !navigator.gpu) throw Error(gpuNeeded);
+  const [THREE, {{ OrbitControls }}, {{ GLTFLoader }}, {{ RoomEnvironment }}] = await Promise.all([
+    import("three"), import("three/addons/controls/OrbitControls.js"),
+    import("three/addons/loaders/GLTFLoader.js"), import("three/addons/environments/RoomEnvironment.js")
+  ]);
 
 const BP = {bp_json};
 const GLB_B64 = "{glb_b64}";
 const SCALE_TO_M = BP.units === "mm" ? 0.001 : (BP.units === "cm" ? 0.01 : 1.0);
 
 const container = document.getElementById('viewport');
-const renderer = new THREE.WebGLRenderer({{ antialias: true }});
+// Explicit backend, with no automatic graphics fallback.
+const config = {{ antialias: true, getFallback: null }};
+const renderer = new THREE.Renderer(new THREE.WebGPUBackend(config), config);
+renderer.library = new THREE.StandardNodeLibrary();
+renderer.isWebGPURenderer = true;
+try {{
+  await renderer.init();
+}} catch (error) {{
+  throw Error(gpuNeeded, {{ cause: error }});
+}}
+if (!renderer.backend.isWebGPUBackend || !renderer.backend.device) throw Error(gpuNeeded);
+renderer.domElement.dataset.backend = "WebGPU";
 renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
 renderer.setSize(container.clientWidth, container.clientHeight);
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
@@ -503,7 +522,11 @@ container.appendChild(renderer.domElement);
 const scene = new THREE.Scene();
 scene.background = new THREE.Color(0x0d1624);
 const pmrem = new THREE.PMREMGenerator(renderer);
-scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+const room = new RoomEnvironment();
+const lighting = pmrem.fromScene(room, 0.04);
+scene.environment = lighting.texture;
+room.dispose();
+pmrem.dispose();
 
 const camera = new THREE.PerspectiveCamera(34, container.clientWidth / container.clientHeight, 0.001, 20);
 const controls = new OrbitControls(camera, renderer.domElement);
@@ -538,16 +561,54 @@ let xrayOn = false;
 let demoPlaying = false;
 let demoT = 0;
 
-new GLTFLoader().parse(bytes.buffer, '', (gltf) => {{
+// Decode embedded maps in place. Fetching a second blob URL for large images
+// can cause a browser to silently drop a normal map when opening a local file.
+const loader = new GLTFLoader();
+const decoded = new Map();
+loader.register(parser => ({{
+  name: 'BlueDraftEmbeddedImages',
+  beforeRoot() {{
+    const standard = parser.loadImageSource.bind(parser);
+    parser.loadImageSource = (index, handler) => {{
+      const image = parser.json.images?.[index];
+      if (!handler.isImageBitmapLoader || image?.bufferView == null ||
+          !/^image\/(png|jpeg|webp|avif)$/.test(image.mimeType)) return standard(index, handler);
+      if (decoded.has(index)) return decoded.get(index).then(t => t.clone());
+      const pending = parser.getDependency('bufferView', image.bufferView).then(async data => {{
+        const blob = new Blob([data], {{ type: image.mimeType }});
+        const bitmap = await createImageBitmap(blob, {{ colorSpaceConversion: 'none', premultiplyAlpha: 'none' }});
+        const texture = new THREE.Texture(bitmap);
+        texture.userData = {{ ...image.extras, mimeType: image.mimeType }};
+        texture.needsUpdate = true;
+        return texture;
+      }});
+      decoded.set(index, pending);
+      return pending;
+    }};
+    return null;
+  }}
+}}));
+const gltf = await loader.parseAsync(bytes.buffer, '');
+await Promise.all(decoded.values());
+decoded.clear();
+function fitDistance(radius) {{
+  const tangent = Math.tan(THREE.MathUtils.degToRad(camera.fov / 2)) * Math.min(camera.aspect, 1);
+  return 1.20 * radius / Math.sin(Math.atan(tangent));
+}}
+{{
   rootGroup = gltf.scene;
   scene.add(rootGroup);
 
   const box = new THREE.Box3().setFromObject(rootGroup);
   const center = box.getCenter(new THREE.Vector3());
   const size = box.getSize(new THREE.Vector3());
-  const radius = size.length() * 0.5;
+  const radius = Math.max(1e-6, size.length() * 0.5);
+  const distance = fitDistance(radius);
+  camera.position.set(1.45, 0.9, 2.1).setLength(distance).add(center);
+  camera.near = radius * 0.005;
+  camera.far = distance * 200;
+  camera.updateProjectionMatrix();
   controls.target.copy(center);
-  camera.position.set(center.x + radius * 1.45, center.y + radius * 0.9, center.z + radius * 2.1);
   controls.update();
 
   // Collect all mesh nodes first
@@ -600,7 +661,7 @@ new GLTFLoader().parse(bytes.buffer, '', (gltf) => {{
     slidersDiv.appendChild(lbl);
     slidersDiv.appendChild(inp);
   }}
-}});
+}}
 
 function applyJoint(id, val) {{
   const e = jointPivots[id];
@@ -654,15 +715,19 @@ document.getElementById('btn-reset').addEventListener('click', () => {{
 }});
 
 window.addEventListener('resize', () => {{
+  // Preserve the user's orbit and zoom relative to the limiting screen axis.
+  const offset = camera.position.clone().sub(controls.target);
+  const oldFit = fitDistance(1);
   camera.aspect = container.clientWidth / container.clientHeight;
+  camera.position.copy(controls.target).addScaledVector(offset, fitDistance(1) / oldFit);
   camera.updateProjectionMatrix();
   renderer.setSize(container.clientWidth, container.clientHeight);
 }});
 
-const clock = new THREE.Clock();
-function animate() {{
-  requestAnimationFrame(animate);
-  const dt = clock.getDelta();
+let previous = performance.now();
+function animate(now) {{
+  const dt = Math.min(0.1, (now - previous) / 1000);
+  previous = now;
   if (demoPlaying && BP.joints.length > 0) {{
     demoT = (demoT + dt * 0.28) % 1.0;
     const ease = (t) => t < 0.5 ? 2*t*t : 1 - Math.pow(-2*t + 2, 2)/2;
@@ -678,8 +743,16 @@ function animate() {{
   }}
   controls.update();
   renderer.render(scene, camera);
+  requestAnimationFrame(animate);
 }}
-animate();
+animate(previous);
+controlsCard.inert = false;
+hud.textContent = "Drag to Orbit · Scroll to Zoom · Right-Drag to Pan";
+}}
+openInspector().catch(error => {{
+  hud.textContent = error.message === gpuNeeded ? gpuNeeded : "Could not load the 3D inspector. Check the Three.js connection and the model.";
+  if (error.message !== gpuNeeded) console.error(error);
+}});
 </script>
 </body>
 </html>

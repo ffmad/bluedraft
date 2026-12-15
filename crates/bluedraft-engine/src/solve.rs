@@ -1,7 +1,7 @@
 use crate::expr::{eval_expr, extract_deps};
 use crate::mesh::Aabb;
 use crate::schema::{
-    BlueprintSpec, ConstraintSpec, ExprOrNum, JointDrivenLink, JointKind, LightingSpec,
+    BlueprintSpec, CoatSpec, ConstraintSpec, ExprOrNum, JointDrivenLink, JointKind, LightingSpec,
     MaterialClass, MotionProfile, PartRole, Provenance, SequenceSpec, ShapeKind, SimSpec, Units,
     VarInput,
 };
@@ -375,6 +375,41 @@ pub struct MassBalanceReport {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SolvedLandmark {
+    pub id: String,
+    pub kind: String,
+    pub pos: [f64; 3],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub normal: Option<[f64; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub radius: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mirrored_from: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SolvedZone {
+    pub id: String,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub landmarks: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pos: Option<[f64; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<[f64; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub radius: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coat_mask: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub length_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lift_mm: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SolvedBlueprint {
     pub spec_hash: String,
     pub name: String,
@@ -400,6 +435,12 @@ pub struct SolvedBlueprint {
     pub sim: Option<SimSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lighting: Option<LightingSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub landmarks: Vec<SolvedLandmark>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub zones: Vec<SolvedZone>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coat: Option<CoatSpec>,
     /// Deepest Russian-doll level actively expanded in this solved tree (`0` = exterior only, `1` = L1 modules, `2+` = deep teardown).
     #[serde(default)]
     pub active_max_depth: u32,
@@ -513,7 +554,16 @@ fn evaluate_once(
     provenance: &BTreeMap<String, Provenance>,
     solver_iterations: usize,
 ) -> Result<SolvedBlueprint> {
-    let vars = eval_var_dag(spec, free_values)?;
+    let mut vars = eval_var_dag(spec, free_values)?;
+    let hash = compute_spec_hash(spec);
+    // Re-evaluate placements for every candidate, including --try and bounded search.
+    // Keep the original spec untouched so edited projects remain parametric.
+    let expanded = spec
+        .layout
+        .as_ref()
+        .map(|layout| layout.expand(spec, &mut vars))
+        .transpose()?;
+    let spec = expanded.as_ref().unwrap_or(spec);
 
     let eval_e = |e: &ExprOrNum, ctx_label: &str| -> Result<f64> {
         match e {
@@ -781,8 +831,111 @@ fn evaluate_once(
         constraints.push(res);
     }
 
+    // Evaluate declarative landmarks (expanding `mirror = "x"|"y"|"z"` into symmetric pairs!) and surface zones
+    let mut landmarks = Vec::with_capacity(spec.landmarks.len() * 2);
+    for lm in &spec.landmarks {
+        let lpos = [
+            round3(eval_e(&lm.pos[0], &format!("landmark.{}.pos[0]", lm.id))?),
+            round3(eval_e(&lm.pos[1], &format!("landmark.{}.pos[1]", lm.id))?),
+            round3(eval_e(&lm.pos[2], &format!("landmark.{}.pos[2]", lm.id))?),
+        ];
+        let lrad = match &lm.radius {
+            Some(r) => Some(round3(eval_e(r, &format!("landmark.{}.radius", lm.id))?)),
+            None => None,
+        };
+        let lnrm = lm.normal.map(|n| {
+            let v = DVec3::from_array(n).normalize_or_zero();
+            [round3(v.x), round3(v.y), round3(v.z)]
+        });
+        landmarks.push(SolvedLandmark {
+            id: lm.id.clone(),
+            kind: lm.kind.clone(),
+            pos: lpos,
+            normal: lnrm,
+            radius: lrad,
+            mirrored_from: None,
+            note: lm.note.clone(),
+        });
+        if let Some(axis) = lm.mirror.as_deref() {
+            let ax = axis.trim().to_ascii_lowercase();
+            let axis_i = match ax.as_str() {
+                "x" => Some(0),
+                "y" => Some(1),
+                "z" => Some(2),
+                _ => None,
+            };
+            if let Some(ai) = axis_i {
+                let mut mpos = lpos;
+                mpos[ai] = round3(-mpos[ai]);
+                let mnrm = lnrm.map(|mut n| {
+                    n[ai] = round3(-n[ai]);
+                    n
+                });
+                let mid = if let Some(stem) = lm.id.strip_suffix("_L") {
+                    format!("{stem}_R")
+                } else if let Some(stem) = lm.id.strip_suffix("_R") {
+                    format!("{stem}_L")
+                } else if let Some(stem) = lm.id.strip_suffix("_l") {
+                    format!("{stem}_r")
+                } else if let Some(stem) = lm.id.strip_suffix("_r") {
+                    format!("{stem}_l")
+                } else {
+                    format!("{}_mirror", lm.id)
+                };
+                landmarks.push(SolvedLandmark {
+                    id: mid,
+                    kind: lm.kind.clone(),
+                    pos: mpos,
+                    normal: mnrm,
+                    radius: lrad,
+                    mirrored_from: Some(lm.id.clone()),
+                    note: lm.note.clone(),
+                });
+            }
+        }
+    }
+
+    let mut zones = Vec::with_capacity(spec.zones.len());
+    for z in &spec.zones {
+        let zpos = match &z.pos {
+            Some(p) => Some([
+                round3(eval_e(&p[0], &format!("zone.{}.pos[0]", z.id))?),
+                round3(eval_e(&p[1], &format!("zone.{}.pos[1]", z.id))?),
+                round3(eval_e(&p[2], &format!("zone.{}.pos[2]", z.id))?),
+            ]),
+            None => None,
+        };
+        let zsize = match &z.size {
+            Some(s) => Some([
+                round3(eval_e(&s[0], &format!("zone.{}.size[0]", z.id))?),
+                round3(eval_e(&s[1], &format!("zone.{}.size[1]", z.id))?),
+                round3(eval_e(&s[2], &format!("zone.{}.size[2]", z.id))?),
+            ]),
+            None => None,
+        };
+        let zrad = match &z.radius {
+            Some(r) => Some(round3(eval_e(r, &format!("zone.{}.radius", z.id))?)),
+            None => None,
+        };
+        zones.push(SolvedZone {
+            id: z.id.clone(),
+            kind: z.kind.clone(),
+            landmarks: z.landmarks.clone(),
+            pos: zpos,
+            size: zsize,
+            radius: zrad,
+            coat_mask: z.coat_mask,
+            length_mm: z.length_mm,
+            lift_mm: z.lift_mm,
+        });
+    }
+
     let fail_count = constraints.iter().filter(|c| !c.passed).count();
-    let hash = compute_spec_hash(spec);
+    // Dotted layout anchors are available during evaluation, but must not
+    // appear as editable variables or invalid Sculta assignment targets.
+    if expanded.is_some() {
+        vars.retain(|key, _| spec.vars.contains_key(key));
+    }
 
     Ok(SolvedBlueprint {
         spec_hash: hash,
@@ -805,6 +958,9 @@ fn evaluate_once(
         contours: spec.contours.clone(),
         sim: spec.sim.clone().filter(|s| !s.is_empty()),
         lighting: spec.lighting.clone().filter(|l| !l.is_empty()),
+        landmarks,
+        zones,
+        coat: spec.coat.clone(),
         active_max_depth: 0,
         max_depth_applied: None,
     })

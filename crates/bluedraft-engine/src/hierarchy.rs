@@ -220,8 +220,10 @@ pub fn spawn_child_blueprint(
                 solved.units.label()
             ),
             budget: parent_spec.meta.budget.clone(),
+            evidence: None,
         },
         envelope: EnvelopeSpec {
+            implicit: false,
             source: None,
             shape: "box".to_string(),
             width: ExprOrNum::Expr("W".to_string()),
@@ -288,6 +290,10 @@ pub fn spawn_child_blueprint(
         sim: None,
         build: None,
         lighting: None,
+        landmarks: Vec::new(),
+        zones: Vec::new(),
+        coat: None,
+        layout: None,
     };
 
     // Prepare updated parent spec pointing at child
@@ -957,7 +963,12 @@ pub fn assemble_glbs_at_depth(
     let base_dir = root_spec_path.parent().unwrap_or(Path::new("."));
     let scale_to_m = solved.units.to_meters();
 
-    let (mut root_json, mut root_bin) = read_glb_raw(root_glb_path)?;
+    let (mut root_json, mut root_bin) = if root_glb_path == root_spec_path {
+        crate::forms::empty_source(&spec)?
+    } else {
+        read_glb_raw(root_glb_path)?
+    };
+    crate::forms::apply(&spec, &mut root_json, &mut root_bin)?;
     ensure_glb_arrays(&mut root_json);
 
     let existing_node_names: Vec<String> = root_json["nodes"]
@@ -1015,6 +1026,9 @@ pub fn assemble_glbs_at_depth(
                         let cand2 = bp_p.parent()?.join(format!("{stem}.glb"));
                         if cand2.exists() {
                             Some(cand2)
+                        } else if load_spec_file(&bp_p).is_ok_and(|s| crate::forms::standalone(&s))
+                        {
+                            Some(bp_p)
                         } else {
                             None
                         }
@@ -1030,7 +1044,16 @@ pub fn assemble_glbs_at_depth(
                     );
                 }
 
-                let (mut child_json, mut child_bin) = read_glb_raw(&child_glb)?;
+                let (mut child_json, mut child_bin) = if part.sub_glb.is_none()
+                    && part
+                        .sub_blueprint
+                        .as_ref()
+                        .is_some_and(|f| base_dir.join(f) == child_glb)
+                {
+                    crate::forms::empty_source(&load_spec_file(&child_glb)?)?
+                } else {
+                    read_glb_raw(&child_glb)?
+                };
 
                 // If this child blueprint itself has expanded grandchildren with GLBs (and depth allows), compose them recursively first!
                 if let Some(sb) = &part.sub_blueprint {
@@ -1064,6 +1087,9 @@ pub fn assemble_glbs_at_depth(
                                 let _ = std::fs::remove_file(tmp);
                                 let _ = std::fs::remove_dir(scratch);
                                 (child_json, child_bin) = result?;
+                            } else {
+                                // Nested assembly already applied its own forms at the root.
+                                crate::forms::apply(&child_spec, &mut child_json, &mut child_bin)?;
                             }
                         }
                     }
@@ -1523,13 +1549,15 @@ fn remap_material_textures(mat: &mut Value, tex_off: usize) {
     }
 }
 
-fn read_glb_raw(path: &Path) -> Result<(Value, Vec<u8>)> {
+pub(crate) fn read_glb_raw(path: &Path) -> Result<(Value, Vec<u8>)> {
     let data = std::fs::read(path).with_context(|| format!("reading GLB {:?}", path))?;
     if data.len() < 20 || &data[0..4] != b"glTF" {
         bail!("invalid GLB header in {:?}", path);
     }
     let json_len = u32::from_le_bytes(data[12..16].try_into().unwrap()) as usize;
-    let json_val: Value = serde_json::from_slice(&data[20..20 + json_len])?;
+    let json_val: Value = serde_json::from_slice(
+        data.get(20..20 + json_len).context("truncated GLB JSON")?,
+    )?;
     let bin_off = 20 + json_len;
     let bin = if bin_off + 8 <= data.len() && &data[bin_off + 4..bin_off + 8] == b"BIN\0" {
         let bin_len = u32::from_le_bytes(data[bin_off..bin_off + 4].try_into().unwrap()) as usize;
@@ -1541,7 +1569,7 @@ fn read_glb_raw(path: &Path) -> Result<(Value, Vec<u8>)> {
     Ok((json_val, bin))
 }
 
-fn write_glb_raw(path: &Path, json_root: &mut Value, bin: &mut Vec<u8>) -> Result<()> {
+pub(crate) fn write_glb_raw(path: &Path, json_root: &mut Value, bin: &mut Vec<u8>) -> Result<()> {
     while !bin.len().is_multiple_of(4) {
         bin.push(0);
     }

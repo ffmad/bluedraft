@@ -316,3 +316,225 @@ fn invalid_dimensions_return_diagnostics_instead_of_panics() {
             .contains("solve_failed"));
     }
 }
+
+#[test]
+#[ignore = "requires sculta on PATH"]
+fn failed_verification_preserves_compilation_but_never_certifies_the_failure() {
+    let d = Case::new();
+    d.library();
+    let args = ["--native-only", "--strict", "--skip-dfm"];
+    let path = d.0.join("sample.bp.toml");
+    let good = fs::read_to_string(&path).unwrap();
+    d.write(
+        "sample.bp.toml",
+        &format!("{good}\n[meta.budget]\nmax_tris=1\n"),
+    );
+    let failed = d.run(&args);
+    assert!(!failed.status.success(), "{failed:?}");
+    let cache: Value =
+        serde_json::from_slice(&fs::read(d.0.join(".bluedraft_cache.json")).unwrap()).unwrap();
+    assert!(cache["stages"]["sculta:root"].is_string());
+    assert!(cache["stages"]["verify_geo"].is_string());
+    assert!(cache["stages"]["verify_tex"].is_null());
+    assert!(!d.run(&args).status.success());
+    d.write("sample.bp.toml", &good);
+    let fixed = d.report(&args, 0);
+    assert_eq!(fixed["stages"][1]["status"], "cached");
+    assert_eq!(
+        d.report(&["--strict", "--native-only"], 0)["stages"][1]["status"],
+        "cached"
+    );
+}
+
+#[test]
+fn pack_includes_selected_plate_channels_without_the_surrounding_folder() {
+    use bluedraft_core::project::Project;
+    let d = Case::new();
+    d.library();
+    fs::create_dir(d.0.join("plate")).unwrap();
+    d.write("plate/albedo.webp", "surface");
+    d.write("plate/private.txt", "excluded");
+    d.write(
+        "bake_config.json",
+        r#"{"styles":{"paint":{"plate":{"dir":"plate"}}}}"#,
+    );
+    let package = Project::pack(&d.0.join("sample.bp.toml"), &[]).unwrap();
+    assert!(package.files.iter().any(|f| f.path == "plate/albedo.webp"));
+    assert!(!package.files.iter().any(|f| f.path == "plate/private.txt"));
+}
+
+#[test]
+fn kit_refuses_replacement_and_excessive_tessellation() {
+    let d = Case::new();
+    let kit = d.0.join("kit.sculta");
+    let run = |segments: &str| {
+        Command::new(env!("CARGO_BIN_EXE_bluedraft"))
+            .args(["kit", "--segments", segments, "--out"])
+            .arg(&kit)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    };
+    assert!(!run("33"));
+    assert!(!kit.exists());
+    assert!(run("6"));
+    let source = fs::read(&kit).unwrap();
+    assert!(!run("4"));
+    assert_eq!(fs::read(&kit).unwrap(), source);
+}
+
+#[test]
+#[ignore = "requires sculta on PATH"]
+fn kit_round_trips_as_native_editable_geometry() {
+    let d = Case::new();
+    d.library();
+    let kit = d.0.join("kit.sculta");
+    assert!(Command::new(env!("CARGO_BIN_EXE_bluedraft"))
+        .args(["kit", "--out"])
+        .arg(&kit)
+        .status()
+        .unwrap()
+        .success());
+    d.write(
+        "sample.bp.toml",
+        &format!("{SPEC}\n[build]\ngeometry_libraries=['kit.sculta']\n"),
+    );
+    d.write(
+        "sample.sculta",
+        r#"units("mm")
+_w = 1 # @bluedraft W
+def metal(s) = bd_finish(s,"body","metal",(0.6,0.6,0.6),0.8,0.4)
+body = metal(bd_frame(-_w/2+1,1,_w/2-1,19,3,1))
+"#,
+    );
+    d.report(&["--preflight", "--native-only"], 0);
+    let bp = d.0.join("sample.bp.toml");
+    let p = bluedraft_core::project::Project::pack(&bp, &[]).unwrap();
+    assert!(p.files.iter().any(|f| f.path == "kit.sculta"));
+    let out = d.0.join("preview");
+    let preview = p.render(&out, true).unwrap();
+    assert!(out.join("model.glb").exists(), "{preview}");
+}
+
+#[test]
+#[ignore = "requires sculta on PATH"]
+fn native_geometry_cache_reuses_only_matching_intact_recipes() {
+    let owner = Case::new();
+    let shared = owner.0.join("meshes");
+    let build = |d: &Case, force: bool| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_bluedraft"));
+        cmd.current_dir(&d.0)
+            .env("BLUEDRAFT_GEOMETRY_CACHE", &shared)
+            .args([
+                "build",
+                "sample.bp.toml",
+                "--native-only",
+                "--strict",
+                "--json",
+            ]);
+        if force {
+            cmd.arg("--force");
+        }
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()["stages"][1].clone()
+    };
+    owner.library();
+    assert_eq!(build(&owner, false)["status"], "rebuilt");
+    let copy = Case::new();
+    copy.library();
+    assert_eq!(
+        build(&copy, false)["detail"],
+        "restored compiled native geometry"
+    );
+    assert_eq!(
+        fs::read(owner.0.join("sample.glb")).unwrap(),
+        fs::read(copy.0.join("sample.glb")).unwrap()
+    );
+    let entry = fs::read_dir(&shared)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    fs::write(entry, "damaged").unwrap();
+    let fresh = Case::new();
+    fresh.library();
+    assert_eq!(build(&fresh, false)["status"], "rebuilt");
+    assert_eq!(build(&fresh, true)["status"], "rebuilt");
+    fresh.write("common.sculta", &LIB.replace("vertical,1", "vertical,2"));
+    assert_eq!(build(&fresh, false)["status"], "rebuilt");
+}
+
+const LAYOUT: &str = r#"[meta]
+name="Native layout"
+[vars]
+span=120
+[layout]
+resolution=512
+palette={p="557394",k="rubber:393a3e"}
+solids='''
+pad p plate span,10,40 on=ground
+rests k cy 5,3 on=pad.top fit=x,3,10
+tab p box 10,6,8 on=pad.top avoid=x,2,rests
+'''
+"#;
+
+#[test]
+fn layout_preflight_is_read_only_and_explains_impossible_fit() {
+    let d = Case::new();
+    d.write("sample.bp.toml", LAYOUT);
+    d.write("sculta", "");
+    let p = d.report(
+        &["--skip-bake", "--preflight", "--native-only", "--strict"],
+        0,
+    );
+    assert_eq!(p["geometry"][0]["kind"], "layout");
+    assert_eq!(p["geometry"][0]["bindings"], serde_json::json!(["span"]));
+    assert_eq!(fs::read_dir(&d.0).unwrap().count(), 2);
+    d.write(
+        "sample.bp.toml",
+        &LAYOUT.replace("avoid=x,2", "avoid=x,100"),
+    );
+    let r = d.report(
+        &["--skip-bake", "--preflight", "--native-only", "--strict"],
+        3,
+    );
+    assert!(r.to_string().contains("no feasible clearance"), "{r}");
+    assert!(!d.0.join("sample.glb").exists());
+}
+
+#[test]
+#[ignore = "requires sculta and bluedraft-baker on PATH"]
+fn layout_pack_detail_and_incremental_bake_follow_the_blueprint() {
+    let d = Case::new();
+    d.write("sample.bp.toml", LAYOUT);
+    d.write(
+        "sample.sculta",
+        "unused recipe should not enter the archive",
+    );
+    let flags = ["--native-only", "--strict", "--skip-dfm"];
+    d.report(&flags, 0);
+    assert!(!d.0.join("bake_config.json").exists());
+    let model = d.0.join("sample_baked.glb");
+    let first = fs::read(&model).unwrap();
+    let warm = d.report(&flags, 0);
+    assert!(warm["stages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|s| s["stage"] == "bake" && s["status"] == "cached"));
+    d.write(
+        "sample.bp.toml",
+        &LAYOUT.replace("resolution=512", "resolution=768"),
+    );
+    let rebuilt = d.report(&flags, 0);
+    assert_ne!(first, fs::read(&model).unwrap());
+    assert_eq!(rebuilt["stages"][1]["status"], "cached");
+    let p = bluedraft_core::project::Project::pack(&d.0.join("sample.bp.toml"), &[]).unwrap();
+    assert_eq!(p.files.len(), 1);
+    let preview = d.0.join("detail");
+    p.render(&preview, true).unwrap();
+    assert!(preview.join("model.glb").exists());
+}

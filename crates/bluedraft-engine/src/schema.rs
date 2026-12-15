@@ -9,7 +9,13 @@ use std::collections::BTreeMap;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BlueprintSpec {
     pub meta: MetaSpec,
-    #[serde(default)]
+    /// Optional native solid layout. Resolved again on every parameter trial.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout: Option<crate::layout::LayoutSpec>,
+    #[serde(
+        default = "EnvelopeSpec::omitted",
+        skip_serializing_if = "EnvelopeSpec::is_omitted"
+    )]
     pub envelope: EnvelopeSpec,
     #[serde(default)]
     pub vars: BTreeMap<String, VarInput>,
@@ -42,6 +48,17 @@ pub struct BlueprintSpec {
     /// `blueprint.json` so Companion, Studio, and offline HTML viewers render identically.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lighting: Option<LightingSpec>,
+    /// Optional domain-agnostic 3D reference landmarks (`[[landmarks]]`) with optional symmetry mirroring (`mirror = "x"`).
+    /// Used by living creatures, ergonomic grips, optics, and biomorphic assemblies so downstream sculptors,
+    /// groomers, riggers, and multi-view cameras read solved coordinates from `blueprint.json` with zero hardcoding.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub landmarks: Vec<LandmarkSpec>,
+    /// Optional domain-agnostic surface regions (`[[zones]]`) for coat/bare-skin exclusion, keratin, mucosa, or contour fringe rules.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub zones: Vec<ZoneSpec>,
+    /// Optional declarative organic surface coat / plumage / scale / skin specification (`[coat]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coat: Option<CoatSpec>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -55,6 +72,10 @@ pub struct MetaSpec {
     pub description: String,
     #[serde(default)]
     pub budget: BudgetSpec,
+    /// Optional project-relative path to a root `bluedraft.evidence.v1` ledger (e.g. `"evidence.json"`).
+    /// Root blueprint only; missing or invalid bound evidence fails strict preflight/build.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<String>,
 }
 
 fn default_category() -> String {
@@ -151,8 +172,11 @@ impl Default for BudgetSpec {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EnvelopeSpec {
+    /// Distinguish omitted dimensions from an explicit legacy-sized envelope.
+    #[serde(skip)]
+    pub implicit: bool,
     #[serde(default)]
     pub source: Option<String>,
     #[serde(default = "default_env_shape")]
@@ -196,9 +220,23 @@ fn default_origin() -> [ExprOrNum; 3] {
     ]
 }
 
+impl EnvelopeSpec {
+    fn omitted() -> Self {
+        Self {
+            implicit: true,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn is_omitted(&self) -> bool {
+        self.implicit && self == &Self::omitted()
+    }
+}
+
 impl Default for EnvelopeSpec {
     fn default() -> Self {
         Self {
+            implicit: false,
             source: None,
             shape: default_env_shape(),
             width: ExprOrNum::Num(64.0),
@@ -215,7 +253,7 @@ impl Default for EnvelopeSpec {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum ExprOrNum {
     Num(f64),
@@ -314,6 +352,8 @@ pub enum PartRole {
     #[default]
     Internal,
     Removable,
+    /// Rendered contents, still included in geometry, mass and motion checks.
+    NonManufactured,
     Fastener,
     #[serde(
         alias = "hardware",
@@ -1038,6 +1078,9 @@ impl SimSpec {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct BuildPipelineSpec {
+    /// Editable local geometry evaluated before mounting a part or applying motion.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub forms: Vec<crate::forms::Form>,
     /// Root `.sculta` source file relative to the `.bp.toml` directory (auto-discovered if omitted).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root_sculta: Option<String>,
@@ -1242,6 +1285,14 @@ fn default_portal_normal() -> [f64; 3] {
 pub fn schema_reference_json() -> serde_json::Value {
     serde_json::json!({
         "version": env!("CARGO_PKG_VERSION"),
+        "layout": {
+            "source": "[layout] palette, solids, optional resolution (256..4096)",
+            "grammar": ":layer or name finish primitive dimensions [key=value ...]",
+            "palette": "[polymer|rubber|metal|steel|brass|gloss:]RRGGBB",
+            "primitives": ["box|plate|panel w,h,d","cx|cy|cz radius,length","rx|ry|rz outer,bore,length"],
+            "options": ["r", "ref", "on", "x", "y", "z", "gap", "seat", "fit", "row", "pitch", "inset", "avoid"],
+            "inspect": "bluedraft layout root.bp.toml [--sculta | --bake]"
+        },
         "coordinates": {
             "bluedraft_and_gltf": "Right-handed Y-up (X=right, Y=up grounded 0..H, Z=front(+)/back(-))",
             "sculta_z_up": "sculta_x = bp_x, sculta_y = -bp_z, sculta_z = bp_y"
@@ -1250,7 +1301,7 @@ pub fn schema_reference_json() -> serde_json::Value {
             "units": ["mm", "cm", "m"],
             "provenance": ["MEASURED", "INFERRED", "SOLVED", "STANDARD"],
             "detail_level": ["proxy", "shell", "expanded"],
-            "part_role": ["shell_outer", "shell_lid", "internal", "removable", "fastener", "port_hardware", "optics", "structure"],
+            "part_role": ["shell_outer", "shell_lid", "internal", "removable", "non_manufactured", "fastener", "port_hardware", "optics", "structure"],
             "shape": ["box", "rounded_box", "cylinder", "capsule", "sphere"],
             "material_class": ["matte_polymer", "glossy_polymer", "anodized_metal", "brushed_steel", "dark_rubber", "pcb_fr4", "battery_cell", "copper_gold", "glass_optic", "emissive_led", "team_paint", "concrete_stone"],
             "joint_kind": ["hinge", "slide", "pop_pivot", "spin", "screw", "oscillate", "bayonet"],
@@ -1261,7 +1312,9 @@ pub fn schema_reference_json() -> serde_json::Value {
             "lighting_preset": ["studio", "editorial_sunlit", "overcast_daylight", "gallery_dramatic"],
             "lighting_tone_mapping": ["agx", "aces", "neutral"],
             "lighting_gobo": ["none", "foliage_dapple", "venetian_blinds", "window_grid"],
-            "lighting_portal_style": ["daylight_sky", "warm_courtyard", "softbox"]
+            "lighting_portal_style": ["daylight_sky", "warm_courtyard", "softbox"],
+            "coat_profile": ["short_fur", "long_fur", "feathers", "scales", "skin_pores"],
+            "coat_card_style": ["fur_tuft", "feather_barb", "scale_edge"]
         },
         "constraint_fields": {
             "inside": ["part", "container?", "margin?"],
@@ -1281,7 +1334,8 @@ pub fn schema_reference_json() -> serde_json::Value {
         ],
         "cli_quick_flags": {
             "trace": "bluedraft trace <img> --view front|side|back --units mm --width 240 --contour --out-profile trace.json --out-overlay ov.png",
-            "plan": "bluedraft plan --profile trace_front.json [--profile ...] [--spec root.bp.toml]",
+            "plan": "bluedraft plan --profile trace_front.json [--profile ...] [--spec root.bp.toml] [--evidence evidence.json]",
+            "evidence_binding": "[meta] evidence = 'evidence.json' (bluedraft.evidence.v1 on root blueprint)",
             "spawn_child": "bluedraft spawn-child root.bp.toml --part <id> --out sub/<id>.bp.toml --link-parent --emit-brief",
             "solve": "bluedraft solve root.bp.toml --recursive --strict [--out-sculta s.sculta --out-svg s.svg --out-ecad pcb_constraints.json]",
             "emit_ecad": "bluedraft emit-ecad root.bp.toml [--glb raw.glb] --out pcb_constraints.json",
@@ -1290,6 +1344,7 @@ pub fn schema_reference_json() -> serde_json::Value {
             "verify_geo": "bluedraft verify-geo root.bp.toml assembled.glb --sweep-steps 36 --strict",
             "dfm": "bluedraft dfm root.bp.toml assembled.glb --process fdm|sla|mold|cnc [--heatmap] [--out dfm_report.json] [--strict]",
             "verify_tex": "bluedraft verify-tex root.bp.toml animated.glb --strict",
+            "forms": "bluedraft forms part.bp.toml [--source original.glb] --out candidate.glb. [[build.forms]] target, kind (panel, sweep, hollow), params, rotation_deg?, translation?. Numeric strings reference solved vars.",
             "geometry": { "source": "[build].root_sculta", "libraries": "[build].geometry_libraries = ['shapes.sculta'] (one def per line)", "binding": "_width = 1 # @bluedraft W" },
             "preflight": "bluedraft build root.bp.toml --preflight --native-only --json",
             "build": "bluedraft build root.bp.toml [--native-only] [--force] [--skip-bake] [--dfm-process fdm|sla|mold|cnc] [--strict]",
@@ -1299,6 +1354,95 @@ pub fn schema_reference_json() -> serde_json::Value {
             "publish": "bluedraft publish root.bp.toml animated.glb --target game|threejs|godot|unreal|print|all --out-dir dist [--ktx2] [--meshopt]"
         }
     })
+}
+
+/// Domain-agnostic 3D anatomical / ergonomic reference landmark (`[[landmarks]]`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LandmarkSpec {
+    pub id: String,
+    #[serde(default = "default_landmark_kind")]
+    pub kind: String,
+    pub pos: [ExprOrNum; 3],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub normal: Option<[f64; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub radius: Option<ExprOrNum>,
+    /// Optional symmetry axis (`"x"`, `"y"`, `"z"`): solver automatically generates the mirrored partner landmark.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mirror: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+fn default_landmark_kind() -> String {
+    "anchor".to_string()
+}
+
+/// Domain-agnostic surface zone (`[[zones]]`) controlling coat density, exclusion, or surface material behavior.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ZoneSpec {
+    pub id: String,
+    #[serde(default = "default_zone_kind")]
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub landmarks: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pos: Option<[ExprOrNum; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<[ExprOrNum; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub radius: Option<ExprOrNum>,
+    /// Coat coverage multiplier (`0.0` = bare tissue/keratin, `1.0` = full fur/feathers/scales).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coat_mask: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub length_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lift_mm: Option<f64>,
+}
+
+fn default_zone_kind() -> String {
+    "coat".to_string()
+}
+
+/// Declarative bio-surface coat configuration (`[coat]`): fur, feathers, scales, or micro-pore skin.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct CoatSpec {
+    /// Bio-surface profile: `"short_fur"` | `"long_fur"` | `"feathers"` | `"scales"` | `"skin_pores"`.
+    #[serde(default = "default_coat_profile")]
+    pub profile: String,
+    /// Physical micro-tile repeat span in millimeters (default 16 mm -> 32 px/mm on a 512px tile).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tile_mm: Option<f64>,
+    /// Tangent flow generator mode: `"skeleton_downstream"` | `"radial_crown"` | `"custom"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flow: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub normal_strength: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_strength: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roughness_strength: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spec_primary: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spec_secondary: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iridescence: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rim_backlight: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub card_count: Option<usize>,
+    /// Card cell template: `"fur_tuft"` | `"feather_barb"` | `"scale_edge"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub card_style: Option<String>,
+    /// Automatic K-means color swatch rows extracted from projected albedo (default 4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_palette_rows: Option<usize>,
+}
+
+fn default_coat_profile() -> String {
+    "short_fur".to_string()
 }
 
 /// Concise TOML-first cheat sheet + minimal starter blueprint template.
@@ -1314,7 +1458,7 @@ pub fn schema_reference_text() -> String {
 - units          : mm | cm | m
 - provenance     : MEASURED | INFERRED | SOLVED | STANDARD
 - detail_level   : proxy | shell | expanded
-- role           : shell_outer | shell_lid | internal | removable | fastener | port_hardware | optics | structure
+- role           : shell_outer | shell_lid | internal | removable | non_manufactured | fastener | port_hardware | optics | structure
 - shape          : box | rounded_box | cylinder | capsule | sphere
 - material_class : matte_polymer | glossy_polymer | anodized_metal | brushed_steel | dark_rubber | pcb_fr4 | battery_cell | copper_gold | glass_optic | emissive_led | team_paint | concrete_stone
 - joint.kind     : hinge | slide | pop_pivot | spin | screw | oscillate | bayonet
@@ -1387,6 +1531,21 @@ albedo_luma_min = 0.05
 albedo_luma_max = 0.90
 require_emissive = false
 
+## Native geometry in the blueprint
+  [layout]
+  palette = {{ shell="526778", trim="steel:b1bdcd" }}
+  solids = '''
+  :fixed
+  base shell plate 100,16,50 on=ground r=5
+  pins trim cy 3,4 on=base.top fit=x,4,6
+  '''
+  Use :layer and one id finish primitive dimensions [key=value ...] per line.
+  box/plate/panel w,h,d or cx/cy/cz radius,length or rx/ry/rz outer,bore,length.
+  on=id.face with gap or seat, ref=id, x/y/z offsets, r, row=axis,count,span, pitch=axis,count,step,
+  fit=axis,count,margin, inset=margin, avoid=axis,gap,other[,other...].
+  Use id.x/y/z and id.w/h/d as anchors, @layer in joint part_ids.
+  bluedraft layout root.bp.toml [--sculta | --bake]
+
 ## CLI Quick Commands
   bluedraft trace front.jpg --view front --units mm --width 240 --contour --out-profile trace_front.json
   bluedraft plan --profile trace_front.json --spec root.bp.toml
@@ -1398,6 +1557,9 @@ require_emissive = false
   bluedraft verify-geo root.bp.toml assembled.glb --sweep-steps 36 --strict
   bluedraft dfm root.bp.toml assembled.glb --process fdm|sla|mold|cnc --out dfm_report.json --strict
   bluedraft verify-tex root.bp.toml animated.glb --strict
+  [[build.forms]] targets a local rigid mesh with the same name as its part id.
+  kind = "panel", "sweep" or "hollow". Numeric params accept variable expressions.
+  bluedraft forms part.bp.toml [--source original.glb] --out candidate.glb
   [build].geometry_libraries = ["shapes.sculta"] loads reusable Sculta def expressions.
   Bind a scalar in the main recipe with: _width = 1 # @bluedraft W
   bluedraft build root.bp.toml --preflight --native-only --json

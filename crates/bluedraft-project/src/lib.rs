@@ -1,10 +1,11 @@
 //! Portable source archives. Reading, editing and inspecting an archive never
 //! runs its scripts. A package is an immutable input, never a build result.
 pub mod digest;
+pub mod plates;
 pub mod recipe;
 use anyhow::{bail, ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
-use bluedraft_engine::{hierarchy, BlueprintSpec};
+use bluedraft_engine::{hierarchy, look::Look, BlueprintSpec};
 pub use digest::sha256_hex;
 pub use recipe::bind_sculta;
 use semver::Version;
@@ -18,6 +19,8 @@ use std::{
 };
 
 const FORMAT: &str = "bluedraft.project";
+pub const LOOK_FILE: &str = "look.bdlook.json";
+pub const REFERENCE_INTENT_FILE: &str = bluedraft_engine::evidence::REFERENCE_INTENT_FILE;
 const LIMIT: usize = 32 * 1024 * 1024;
 const COUNT: usize = 512;
 const DEPTH: usize = 24;
@@ -97,8 +100,10 @@ fn spec_at(files: &Files, path: &str) -> Result<BlueprintSpec> {
 fn validate_tree(files: &Files, root: &str) -> Result<()> {
     fn visit(
         files: &Files,
+        root_path: &str,
         path: &str,
         stack: &mut BTreeSet<String>,
+        checked_reviews: &mut BTreeSet<(String, String)>,
         budget: &mut usize,
     ) -> Result<()> {
         ensure!(
@@ -106,6 +111,32 @@ fn validate_tree(files: &Files, root: &str) -> Result<()> {
             "cycle or depth limit at {path}"
         );
         let spec = spec_at(files, path)?;
+        if path != root_path && spec.meta.evidence.is_some() {
+            bail!("child blueprint {path} cannot bind [meta].evidence; bind evidence on root only");
+        }
+        if let Some(rev) = spec
+            .layout
+            .as_ref()
+            .and_then(|l| l.spatial_revision.as_ref())
+        {
+            let obs = relative(path, "spatial/observations.json")?;
+            if checked_reviews.insert((obs, rev.clone())) {
+                let entry = |name: &str| -> Result<&[u8]> {
+                    let key = relative(path, name)?;
+                    Ok(files
+                        .get(&key)
+                        .with_context(|| format!("missing review file {key}"))?
+                        .as_slice())
+                };
+                bluedraft_engine::spatial::validate_binding(
+                    entry("spatial/observations.json")?,
+                    entry("spatial/decisions.json")?,
+                    entry("spatial/interpretation.json")?,
+                    rev,
+                )
+                .with_context(|| format!("invalid spatial review in {path}"))?;
+            }
+        }
         *budget = budget
             .checked_sub(1 + spec.parts.len() + spec.joints.len())
             .context("too many assembly instances")?;
@@ -116,7 +147,14 @@ fn validate_tree(files: &Files, root: &str) -> Result<()> {
                 "duplicate or empty part ID in {path}"
             );
             if let Some(child) = &part.sub_blueprint {
-                visit(files, &relative(path, child)?, stack, budget)?;
+                visit(
+                    files,
+                    root_path,
+                    &relative(path, child)?,
+                    stack,
+                    checked_reviews,
+                    budget,
+                )?;
             }
         }
         for dep in dependencies(&spec) {
@@ -127,6 +165,9 @@ fn validate_tree(files: &Files, root: &str) -> Result<()> {
         Ok(())
     }
     safe(root)?;
+    if let Some(bytes) = files.get(LOOK_FILE) {
+        Look::parse(bytes).context(LOOK_FILE)?;
+    }
     let mut folded = BTreeSet::new();
     let mut dirs = BTreeSet::new();
     for path in files.keys() {
@@ -139,7 +180,48 @@ fn validate_tree(files: &Files, root: &str) -> Result<()> {
     }
     ensure!(dirs.is_disjoint(&folded), "directory/file collision");
     let mut budget = 4096;
-    visit(files, root, &mut BTreeSet::new(), &mut budget)
+    visit(
+        files,
+        root,
+        root,
+        &mut BTreeSet::new(),
+        &mut BTreeSet::new(),
+        &mut budget,
+    )?;
+    let root_spec = spec_at(files, root)?;
+    let intent = if let Some(bytes) = files.get(REFERENCE_INTENT_FILE) {
+        Some(
+            bluedraft_engine::evidence::parse_reference_intent_bytes(bytes)
+                .context(REFERENCE_INTENT_FILE)?,
+        )
+    } else {
+        None
+    };
+    if let Some(ev_rel) = root_spec.meta.evidence.as_deref() {
+        let ev_key = relative(root, ev_rel)?;
+        let bytes = files
+            .get(&ev_key)
+            .with_context(|| format!("missing bound evidence {ev_key}"))?;
+        let doc = bluedraft_engine::evidence::parse_evidence_bytes(bytes)
+            .with_context(|| format!("invalid evidence {ev_key}"))?;
+        if let Some(ri) = &intent {
+            ensure!(
+                doc.objective == ri.objective,
+                "evidence objective {:?} disagrees with {} objective {:?}",
+                doc.objective.as_str(),
+                REFERENCE_INTENT_FILE,
+                ri.objective.as_str()
+            );
+        }
+    } else if let Some(ri) = &intent {
+        if ri.objective.requires_evidence_binding() {
+            bail!(
+                "{REFERENCE_INTENT_FILE} (objective {:?}) requires root [meta].evidence binding",
+                ri.objective.as_str()
+            );
+        }
+    }
+    Ok(())
 }
 
 fn dependencies(spec: &BlueprintSpec) -> Vec<&str> {
@@ -167,32 +249,6 @@ fn dependencies(spec: &BlueprintSpec) -> Vec<&str> {
         }
     }
     deps
-}
-
-// Bake configs may contain author-machine absolute paths. Translate *only*
-// maps under the project root. External data requires a deliberate local copy.
-fn decal_paths(value: &mut Value, dir: &Path) -> Result<Vec<String>> {
-    let mut paths = Vec::new();
-    if let Some(decals) = value.get_mut("decals").and_then(Value::as_array_mut) {
-        for decal in decals {
-            if let Some(map) = decal.get_mut("map") {
-                let name = map.as_str().context("invalid decal map")?;
-                let relative = if Path::new(name).is_absolute() {
-                    Path::new(name)
-                        .strip_prefix(dir)
-                        .context("decal lies outside project root")?
-                        .to_str()
-                        .context("invalid map path")?
-                } else {
-                    name
-                };
-                safe(relative)?;
-                paths.push(relative.to_owned());
-                *map = Value::String(relative.to_owned());
-            }
-        }
-    }
-    Ok(paths)
 }
 
 fn digest(root: &str, files: &[Entry]) -> String {
@@ -308,9 +364,65 @@ impl Project {
     }
 
     pub fn inspect(&self) -> Value {
-        json!({"format":self.format, "version":self.version,"engine":self.engine, "minEngine":self.min_engine,
+        let mut summary = json!({"format":self.format, "version":self.version,"engine":self.engine, "minEngine":self.min_engine,
           "root":self.root, "revision":self.revision, "files":self.files.iter().map(|f|
-              json!({"path":f.path, "sha256":f.sha256})).collect::<Vec<_>>()})
+              json!({"path":f.path, "sha256":f.sha256})).collect::<Vec<_>>()});
+        if let Some(look) = self
+            .files
+            .iter()
+            .find(|entry| entry.path == LOOK_FILE)
+            .and_then(|entry| STANDARD.decode(&entry.data).ok())
+            .and_then(|bytes| Look::parse(&bytes).ok())
+        {
+            summary["look"] = json!(look);
+        }
+        if let Some(ri_entry) = self
+            .files
+            .iter()
+            .find(|entry| entry.path == REFERENCE_INTENT_FILE)
+        {
+            if let Ok(bytes) = STANDARD.decode(&ri_entry.data) {
+                if let Ok(ri) = bluedraft_engine::evidence::parse_reference_intent_bytes(&bytes) {
+                    summary["referenceIntent"] = json!({
+                        "path": ri_entry.path,
+                        "sha256": ri_entry.sha256,
+                        "objective": ri.objective.as_str(),
+                    });
+                }
+            }
+        }
+        if let Some(root_entry) = self.files.iter().find(|entry| entry.path == self.root) {
+            if let Ok(bytes) = STANDARD.decode(&root_entry.data) {
+                if let Ok(text) = std::str::from_utf8(&bytes) {
+                    if let Ok(spec) = toml::from_str::<BlueprintSpec>(text) {
+                        if let Some(ev_rel) = spec.meta.evidence.as_deref() {
+                            if let Ok(ev_key) = relative(&self.root, ev_rel) {
+                                if let Some(ev_entry) =
+                                    self.files.iter().find(|entry| entry.path == ev_key)
+                                {
+                                    if let Ok(ev_bytes) = STANDARD.decode(&ev_entry.data) {
+                                        if let Ok(doc) =
+                                            bluedraft_engine::evidence::parse_evidence_bytes(
+                                                &ev_bytes,
+                                            )
+                                        {
+                                            summary["evidence"] = json!({
+                                                "path": ev_entry.path,
+                                                "sha256": ev_entry.sha256,
+                                                "objective": doc.objective.as_str(),
+                                                "sources": doc.sources.len(),
+                                                "claims": doc.claims.len(),
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        summary
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
@@ -349,6 +461,16 @@ impl Project {
         })?;
         let mut configs = BTreeSet::new();
         let mut pending = vec![root.clone()];
+        // Only the project root owns the presentation. Keep it on the same
+        // checked path as all other sources, including symlink rejection.
+        let look = dir.join(LOOK_FILE);
+        if look.is_symlink() || look.try_exists()? {
+            pending.push(LOOK_FILE.to_owned());
+        }
+        let intent = dir.join(REFERENCE_INTENT_FILE);
+        if intent.is_symlink() || intent.try_exists()? {
+            pending.push(REFERENCE_INTENT_FILE.to_owned());
+        }
         pending.extend_from_slice(include);
         while let Some(path) = pending.pop() {
             safe(&path)?;
@@ -374,6 +496,21 @@ impl Project {
             files.insert(path.clone(), fs::read(&local)?);
             if path.ends_with(".bp.toml") {
                 let bp = spec_at(&files, &path)?;
+                if path == root {
+                    if let Some(ev) = bp.meta.evidence.as_deref() {
+                        pending.push(relative(&path, ev)?);
+                    }
+                }
+                if bp
+                    .layout
+                    .as_ref()
+                    .and_then(|l| l.spatial_revision.as_ref())
+                    .is_some()
+                {
+                    for evidence in ["observations", "decisions", "interpretation"] {
+                        pending.push(relative(&path, &format!("spatial/{evidence}.json"))?);
+                    }
+                }
                 for dep in dependencies(&bp)
                     .into_iter()
                     .chain(bp.parts.iter().filter_map(|p| p.sub_blueprint.as_deref()))
@@ -407,6 +544,9 @@ impl Project {
                     relative(&path, "bake_config.json")?,
                     relative(&path, "root.sculta")?,
                 ] {
+                    if bp.layout.is_some() && candidate.ends_with(".sculta") {
+                        continue;
+                    }
                     if dir.join(&candidate).is_file() {
                         pending.push(candidate);
                     }
@@ -415,11 +555,29 @@ impl Project {
         }
         for cfg in configs {
             if let Some(bytes) = files.get_mut(&cfg) {
-                let mut config: Value = serde_json::from_slice(bytes)?;
+                let base = root_dir.join(&cfg);
+                let mut config = plates::recipe(&base, bytes)?;
                 let original = config.clone();
-                let maps = decal_paths(&mut config, &root_dir)?;
+                plates::rebase_maps(&mut config, base.parent().unwrap())?;
+                let mut maps = Vec::new();
+                for path in plates::inputs(&config, base.parent().unwrap())? {
+                    let key = path
+                        .strip_prefix(&root_dir)
+                        .context("material plate outside project")?
+                        .to_str()
+                        .context("invalid material plate path")?;
+                    safe(key)?;
+                    maps.push(key.to_owned());
+                }
                 if config != original {
-                    *bytes = serde_json::to_vec_pretty(&config)?;
+                    *bytes = if base
+                        .extension()
+                        .is_some_and(|e| e.eq_ignore_ascii_case("toml"))
+                    {
+                        toml::to_string_pretty(&config)?.into_bytes()
+                    } else {
+                        serde_json::to_vec_pretty(&config)?
+                    };
                 }
                 for key in maps {
                     if files.contains_key(&key) {
@@ -437,7 +595,7 @@ impl Project {
                     total += meta.len();
                     ensure!(
                         meta.is_file() && total <= LIMIT as u64 && files.len() < COUNT,
-                        "invalid decal {key}"
+                        "invalid texture {key}"
                     );
                     files.insert(key, fs::read(local)?);
                 }
@@ -450,11 +608,17 @@ impl Project {
     /// archives rather than trusting edited data with stale hashes.
     pub fn edit(&self, path: &str, source: &str) -> Result<Self> {
         let mut files = self.decode()?;
+        let bound_evidence = spec_at(&files, &self.root)
+            .ok()
+            .and_then(|spec| spec.meta.evidence.as_deref().and_then(|ev| relative(&self.root, ev).ok()));
+        let is_bound_evidence = bound_evidence.as_deref() == Some(path);
         ensure!(
-            path.ends_with(".bp.toml") && files.contains_key(path),
-            "unknown blueprint"
+            path == LOOK_FILE
+                || is_bound_evidence
+                || (path.ends_with(".bp.toml") && files.contains_key(path)),
+            "unknown blueprint, evidence, or look file"
         );
-        if files[path] == source.as_bytes() {
+        if files.get(path).map(Vec::as_slice) == Some(source.as_bytes()) {
             return Ok(self.clone());
         }
         files.insert(path.into(), source.as_bytes().to_vec());
@@ -542,32 +706,40 @@ fn compile_part(spec_path: &Path, seen: &mut BTreeSet<PathBuf>) -> Result<PathBu
             }
         }
     }
-    let file = spec
-        .build
-        .as_ref()
-        .and_then(|b| b.root_sculta.as_deref())
-        .map(|s| base.join(s))
-        .or_else(|| {
-            [
-                format!("{stem}_root.sculta"),
-                format!("{stem}_chassis.sculta"),
-                format!("{stem}.sculta"),
-                "root.sculta".to_owned(),
-            ]
-            .into_iter()
-            .map(|n| base.join(n))
-            .find(|p| p.is_file())
-        })
-        .with_context(|| {
-            format!("Missing authored Sculta geometry for {stem}. Build a layout instead.")
-        })?;
+    let source = if spec.layout.is_some() {
+        bluedraft_engine::layout::resolved(&spec)?.sculta
+    } else {
+        let file = spec
+            .build
+            .as_ref()
+            .and_then(|b| b.root_sculta.as_deref())
+            .map(|s| base.join(s))
+            .or_else(|| {
+                [
+                    format!("{stem}_root.sculta"),
+                    format!("{stem}_chassis.sculta"),
+                    format!("{stem}.sculta"),
+                    "root.sculta".to_owned(),
+                ]
+                .into_iter()
+                .map(|n| base.join(n))
+                .find(|p| p.is_file())
+            });
+        let Some(file) = file else {
+            if bluedraft_engine::forms::standalone(&spec) {
+                return Ok(spec_path.to_owned());
+            }
+            bail!("Missing geometry for {stem}. Supply a Sculta recipe, layout or local forms.");
+        };
+        let mut source = recipe::library_source(base, spec.build.as_ref())?;
+        source.push_str(&bind_sculta(&fs::read_to_string(file)?, &params)?);
+        source
+    };
     ensure!(
         !glb.exists(),
         "assembly output collides with input {stem}.glb"
     );
     let bound = base.join(format!(".{stem}.bound.sculta"));
-    let mut source = recipe::library_source(base, spec.build.as_ref())?;
-    source.push_str(&bind_sculta(&fs::read_to_string(file)?, &params)?);
     fs::File::create_new(&bound)?.write_all(source.as_bytes())?;
     let result = std::process::Command::new("sculta")
         .arg("eval")

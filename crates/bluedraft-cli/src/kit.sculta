@@ -1,0 +1,13 @@
+# BlueDraft hardware profiles. Use local units for all dimensions.
+def bd_edge(w,d,h,r,n=2) = (box(w,d,h) | bevel(all,r,segs=n))
+def bd_boss(r,h,fillet,n=32) = (cyl(r,h,segs=n) | bevel(all,fillet,segs=2))
+def bd_bush(r,bore,h,fillet,n=24) = (pipe(r,bore,h,segs=n) | bevel(all,fillet,segs=2))
+def bd_span(x0,z0,x1,z1,r,n=20) = (cyl(r,sqrt((x1-x0)*(x1-x0)+(z1-z0)*(z1-z0)),segs=n) | rot(0,atan2(x1-x0,z1-z0)*180/pi,0) | move((x0+x1)/2,0,(z0+z1)/2))
+def bd_ring_row(x0,z0,x1,z1,n,r,gauge) = (torus(r,gauge,segs=16,rings=6) | rot(0,atan2(x1-x0,z1-z0)*180/pi,0) | move(x0+(x1-x0)*0.5/n,0,z0+(z1-z0)*0.5/n) | array(n,step=((x1-x0)/n,0,(z1-z0)/n)))
+def bd_wire_run(w,h,pitch,gauge,angle,length,n=8) = (cyl(gauge,length,segs=n) | rot(0,angle,0) | move(-0.5*pitch*ceil((w+h)/pitch),0,0) | array(1+ceil((w+h)/pitch),step=(pitch,0,0)))
+def bd_bolt_circle(r,h,pitch,n,z,facets=6) = (cyl(r,h,segs=facets) | move(pitch,0,z) | radial(n,r=0,axis=z))
+def bd_stack(s,x,y,z,n,dz) = (s | move(x,y,z) | array(n,step=(0,0,dz)))
+def bd_pair(s,x0,x1,y,z) = (s | move(x0,y,z) | array(2,step=(x1-x0,0,0)))
+def bd_finish(s,g,id,tint,m,r,a=36,u=45,pad=0.01) = (s | smooth(a) | unwrap(angle=u,margin=pad) | mat(id,color=tint,metallic=m,roughness=r) | group(g))
+def bd_spun(s,g,id,tint,m,r) = (s | smooth(36) | unwrap(angle=45,margin=0.01) | tangents("radial") | mat(id,color=tint,metallic=m,roughness=r) | group(g))
+def bd_lit(s,g,id,tint,m,r,light) = (s | smooth(36) | unwrap(angle=45,margin=0.01) | mat(id,color=tint,metallic=m,roughness=r,emissive=light) | group(g))

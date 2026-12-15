@@ -35,8 +35,10 @@ fn make_box_spec() -> BlueprintSpec {
             units: Units::Mm,
             description: "Unit test enclosure".to_string(),
             budget: Default::default(),
+            evidence: None,
         },
         envelope: EnvelopeSpec {
+            implicit: false,
             source: None,
             shape: "rounded_box".to_string(),
             width: ExprOrNum::Expr("W".to_string()),
@@ -144,12 +146,18 @@ fn make_box_spec() -> BlueprintSpec {
         sim: None,
         build: None,
         lighting: None,
+        landmarks: Vec::new(),
+        zones: Vec::new(),
+        coat: None,
+        layout: None,
     }
 }
 
 #[test]
 fn test_plan_missing_is_domain_agnostic_and_detects_gaps() {
     let front_only = ReferenceProfile {
+        width_anchored: true,
+        height_anchored: false,
         source_path: "concept.png".into(),
         source_kind: "image_2d".into(),
         view: "front".into(),
@@ -1319,6 +1327,19 @@ mesh_patterns = ["thin_shell"]
     )
     .unwrap();
     assert_eq!(fdm_rep.parts_analyzed, 1);
+    assert_eq!(fdm_rep.glb_sha256.len(), 64);
+    let contents: BlueprintSpec =
+        toml::from_str(&bp_toml.replace("shell_outer", "non_manufactured")).unwrap();
+    let excluded = run_dfm_check(
+        &glb_path,
+        &solve_blueprint(&contents).unwrap(),
+        &DfmOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(excluded.parts_analyzed, 0);
+    assert_eq!(excluded.excluded_parts, ["thin_shell"]);
+    assert!(excluded.defects.is_empty() && excluded.bore_clearances.is_empty());
+    assert_eq!(excluded.glb_sha256, fdm_rep.glb_sha256);
     let wall = fdm_rep.parts[0].p05_wall_mm.unwrap();
     assert!(
         (wall - 0.6).abs() < 0.05,
@@ -1764,4 +1785,79 @@ intensity = 1.85
     let solved_plain = solve_blueprint(&plain).unwrap();
     let plain_json = serde_json::to_value(&solved_plain).unwrap();
     assert!(plain_json.get("lighting").is_none());
+    assert!(plain_json.get("landmarks").is_none());
+    assert!(plain_json.get("zones").is_none());
+    assert!(plain_json.get("coat").is_none());
+}
+
+#[test]
+fn test_living_landmarks_zones_and_coat_solving() {
+    let toml_living = r#"
+[meta]
+name = "test_songbird"
+category = "creature"
+units = "mm"
+
+[envelope]
+shape = "box"
+width = "W"
+height = "H"
+depth = "D"
+
+[vars]
+W = 54.0
+H = 115.0
+D = 128.0
+eye_x = 8.4
+
+[[parts]]
+id = "body"
+role = "shell_outer"
+shape = "capsule"
+pos = [0, 62, 0]
+size = [46, 90, 88]
+
+[coat]
+profile = "feathers"
+tile_mm = 12.0
+flow = "skeleton_downstream"
+iridescence = 0.28
+card_count = 640
+card_style = "feather_barb"
+auto_palette_rows = 4
+
+[[landmarks]]
+id = "eye_L"
+kind = "optic_socket"
+pos = ["eye_x", 92.0, 26.5]
+normal = [0.85, 0.08, 0.52]
+radius = 3.2
+mirror = "x"
+
+[[landmarks]]
+id = "beak_tip"
+kind = "beak"
+pos = [0.0, 89.5, 42.0]
+normal = [0.0, -0.05, 1.0]
+
+[[zones]]
+id = "beak_keratin"
+kind = "keratin"
+landmarks = ["beak_tip"]
+radius = 8.5
+coat_mask = 0.0
+"#;
+    let spec: BlueprintSpec = toml::from_str(toml_living).unwrap();
+    let solved = solve_blueprint(&spec).unwrap();
+    assert_eq!(solved.landmarks.len(), 3);
+    assert_eq!(solved.landmarks[0].id, "eye_L");
+    assert_eq!(solved.landmarks[1].id, "eye_R");
+    assert_eq!(solved.landmarks[1].mirrored_from.as_deref(), Some("eye_L"));
+    assert!((solved.landmarks[1].pos[0] + 8.4).abs() < 1e-6);
+    assert_eq!(solved.zones.len(), 1);
+    assert_eq!(solved.zones[0].coat_mask, Some(0.0));
+    let coat = solved.coat.as_ref().unwrap();
+    assert_eq!(coat.profile, "feathers");
+    assert_eq!(coat.card_style.as_deref(), Some("feather_barb"));
+    assert_eq!(coat.auto_palette_rows, Some(4));
 }

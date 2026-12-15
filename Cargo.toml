@@ -1,6 +1,8 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/bluedraft-environment",
+    "crates/bluedraft-spatial",
     "crates/bluedraft-engine",
     "crates/bluedraft-project",
     "crates/bluedraft-pipeline",
@@ -11,18 +13,20 @@ members = [
 ]
 
 [workspace.package]
-version = "0.10.1"
+version = "0.10.2"
 edition = "2021"
 license-file = "LICENSE"
 readme = "README.md"
 repository = "https://github.com/ffmad/bluedraft"
 
 [workspace.dependencies]
-bluedraft-engine = { path = "crates/bluedraft-engine", version = "0.10.1" }
-bluedraft-project = { path = "crates/bluedraft-project", version = "0.10.1" }
-bluedraft-pipeline = { path = "crates/bluedraft-pipeline", version = "0.10.1" }
-bluedraft-toolchain = { path = "crates/bluedraft-toolchain", version = "0.10.1" }
-bluedraft-core = { path = "crates/bluedraft-core", version = "0.10.1" }
+bluedraft-environment = { path = "crates/bluedraft-environment", version = "0.10.2" }
+bluedraft-spatial = { path = "crates/bluedraft-spatial", version = "0.10.2" }
+bluedraft-engine = { path = "crates/bluedraft-engine", version = "0.10.2" }
+bluedraft-project = { path = "crates/bluedraft-project", version = "0.10.2" }
+bluedraft-pipeline = { path = "crates/bluedraft-pipeline", version = "0.10.2" }
+bluedraft-toolchain = { path = "crates/bluedraft-toolchain", version = "0.10.2" }
+bluedraft-core = { path = "crates/bluedraft-core", version = "0.10.2" }
 anyhow = "1"
 base64 = "0.22"
 clap = { version = "4", features = ["derive"] }

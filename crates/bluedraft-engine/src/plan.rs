@@ -68,35 +68,50 @@ pub fn analyze_missing_pieces(
     let mut has_contour = false;
     let mut units_label = "mm".to_string();
 
+    if let Some(first) = profiles.first() {
+        units_label = first.units.label().to_owned();
+    }
     for p in profiles {
-        units_label = p.units.label().to_string();
         let v = p.view.to_ascii_lowercase();
         observed.insert(v.clone());
+        let factor = p.units.to_mm() / profiles[0].units.to_mm();
         if p.source_kind == "mesh_3d" {
-            observed.insert("front".to_string());
-            observed.insert("side".to_string());
-            observed.insert("back".to_string());
-            observed.insert("top".to_string());
-            depth_is_measured = true;
-        }
-        if matches!(v.as_str(), "front" | "back" | "top") {
-            measured_w = Some(p.width);
-        }
-        if matches!(v.as_str(), "front" | "back" | "side" | "left" | "right") {
-            measured_h = Some(p.height);
-        }
-        if matches!(v.as_str(), "side" | "left" | "right") {
-            measured_d = Some(p.width); // horizontal span of side elevation is depth!
-            depth_is_measured = true;
-        } else if v == "top" || v == "bottom" {
-            measured_d = Some(p.height);
-            depth_is_measured = true;
-        } else if measured_d.is_none() {
-            measured_d = p.depth;
+            observed.extend(["front", "side", "back", "top"].map(str::to_owned));
+            measured_w = Some(p.width * factor);
+            measured_h = Some(p.height * factor);
+            if let Some(depth) = p.depth {
+                measured_d = Some(depth * factor);
+                depth_is_measured = true;
+            }
+        } else {
+            if p.width_anchored {
+                match v.as_str() {
+                    "front" | "back" | "top" | "bottom" => measured_w = Some(p.width * factor),
+                    "side" | "left" | "right" => {
+                        measured_d = Some(p.width * factor);
+                        depth_is_measured = true;
+                    }
+                    _ => {}
+                }
+            }
+            if p.height_anchored {
+                match v.as_str() {
+                    "front" | "back" | "side" | "left" | "right" => {
+                        measured_h = Some(p.height * factor)
+                    }
+                    "top" | "bottom" => {
+                        measured_d = Some(p.height * factor);
+                        depth_is_measured = true;
+                    }
+                    _ => {}
+                }
+            }
         }
         if p.parting_seam_y.is_some() {
             has_parting_seam = true;
-            parting_y_val = p.parting_seam_y;
+            if p.height_anchored {
+                parting_y_val = p.parting_seam_y.map(|v| v * factor);
+            }
             parting_ratio_val = p.parting_seam_ratio;
         }
         if !p.contour_pts.is_empty() {
