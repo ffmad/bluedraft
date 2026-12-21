@@ -684,6 +684,7 @@ pub fn starter_blueprint_from_profile(name: &str, profile: &ReferenceProfile) ->
             m.insert(profile.view.clone(), profile.contour_pts.clone());
             m
         },
+        sketches: Vec::new(),
         sim: None,
         build: None,
         lighting: None,
@@ -691,6 +692,7 @@ pub fn starter_blueprint_from_profile(name: &str, profile: &ReferenceProfile) ->
         zones: Vec::new(),
         coat: None,
         layout: None,
+        mechanics: None,
     }
 }
 

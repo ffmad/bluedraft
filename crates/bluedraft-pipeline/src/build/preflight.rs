@@ -5,7 +5,7 @@ use anyhow::{bail, Context, Result};
 use bluedraft_engine::{
     dfm::DfmProcess,
     hierarchy::{load_spec_file, solve_recursive_at_depth, RecursiveSolveReport},
-    schema::{BlueprintSpec, DetailLevel},
+    schema::{BlueprintSpec, DetailLevel, MaterialClass},
     solve::solve_blueprint,
 };
 use bluedraft_project::recipe;
@@ -209,7 +209,22 @@ fn check_spatial(
 pub fn preflight(spec_path: &Path, opts: &BuildOptions) -> PreflightReport {
     let mut report = PreflightReport::new(opts.native_only);
     if let Err(e) = Inputs::resolve(spec_path, opts, &mut report) {
-        report.error("invalid_blueprint", spec_path, format!("{e:#}"));
+        let multi = diagnose_raw_toml_schema(spec_path, &mut report);
+        if multi == 0 {
+            report.error("invalid_blueprint", spec_path, format!("{e:#}"));
+        } else {
+            report.issue(
+                false,
+                "invalid_blueprint_summary",
+                spec_path,
+                None,
+                format!("Fix the {multi} schema error(s) above in one pass (original parse stop: {e:#})."),
+            );
+        }
+        if let Some(dir) = spec_path.parent() {
+            validate_bake_config_preflight(&dir.join("bake_config.json"), None, &mut report);
+            validate_production_plan_preflight(&dir.join("production.json"), None, &mut report);
+        }
     } else if report.passed && !opts.strict {
         // The strict path already verified the complete solve and its contracts.
         if let Err(e) = solve_recursive_at_depth(spec_path, opts.max_depth) {
@@ -526,6 +541,8 @@ impl Inputs {
                     &plan.bake_config,
                     "Missing bake configuration",
                 );
+            } else if plan.bake_config.is_file() {
+                validate_bake_config_preflight(&plan.bake_config, Some(&spec), report);
             }
             plan.baker = resolve_baker(dir, cfg.baker_script.as_deref());
             match &plan.baker {
@@ -548,6 +565,8 @@ impl Inputs {
                 report.hook(pb, "Post-bake");
             }
         }
+        validate_sim_displays_preflight(&path, &spec, report);
+        validate_production_plan_preflight(&dir.join("production.json"), Some(&spec), report);
         for job in &plan.recipes {
             if job.imports.contains(&job.output)
                 || job
@@ -560,6 +579,7 @@ impl Inputs {
                     "A supplied mesh would be overwritten. Give the source mesh its own filename.",
                 );
             }
+            validate_sculta_common_pitfalls(&job.path, &job.source, report);
         }
         if report.passed && opts.strict {
             match solve_recursive_at_depth(&path, opts.max_depth) {
@@ -1061,5 +1081,899 @@ fn check_glb(path: &Path, report: &mut PreflightReport) {
             path,
             "Missing or invalid glTF 2.0 binary header or file length.",
         );
+    }
+}
+
+fn diagnose_raw_toml_schema(path: &Path, report: &mut PreflightReport) -> usize {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return 0;
+    };
+    let Ok(val) = toml::from_str::<toml::Value>(&raw) else {
+        return 0;
+    };
+    let Some(root) = val.as_table() else {
+        return 0;
+    };
+    let mut found = 0usize;
+
+    const VALID_UNITS: &[&str] = &["mm", "cm", "m"];
+    const VALID_ROLES: &[&str] = &[
+        "shell_outer",
+        "shell",
+        "outer_shell",
+        "shell_lid",
+        "lid",
+        "internal",
+        "removable",
+        "non_manufactured",
+        "fastener",
+        "port_hardware",
+        "hardware",
+        "port",
+        "control",
+        "actuator",
+        "mechanism",
+        "optics",
+        "display",
+        "screen",
+        "structure",
+        "frame",
+        "structural",
+    ];
+    const VALID_SHAPES: &[&str] = &["box", "rounded_box", "cylinder", "capsule", "sphere"];
+    const VALID_MATERIALS: &[&str] = &[
+        "matte_polymer",
+        "matte_plastic",
+        "plastic",
+        "wood",
+        "enamel",
+        "glossy_polymer",
+        "glossy_plastic",
+        "anodized_metal",
+        "anodized_aluminum",
+        "aluminum",
+        "brushed_steel",
+        "brushed_metal",
+        "stainless",
+        "steel",
+        "chrome",
+        "dark_rubber",
+        "rubber",
+        "silicone",
+        "pcb_fr4",
+        "pcb",
+        "fr4",
+        "battery_cell",
+        "battery",
+        "copper_gold",
+        "brass",
+        "copper",
+        "gold",
+        "glass_optic",
+        "glass",
+        "clear_plastic",
+        "emissive_led",
+        "emissive",
+        "led",
+        "team_paint",
+        "concrete_stone",
+        "concrete",
+        "stone",
+    ];
+    const VALID_DETAIL_LEVELS: &[&str] = &["proxy", "shell", "expanded"];
+    const VALID_PROVENANCE: &[&str] = &["measured", "inferred", "solved", "standard"];
+    const VALID_JOINT_KINDS: &[&str] = &[
+        "hinge",
+        "slide",
+        "pop_pivot",
+        "spin",
+        "screw",
+        "oscillate",
+        "bayonet",
+    ];
+    const VALID_MOTION_PROFILES: &[&str] = &[
+        "ping_pong",
+        "momentary",
+        "continuous",
+        "ratchet_step",
+        "flyback",
+    ];
+    const VALID_BUILD_KEYS: &[&str] = &[
+        "forms",
+        "root_sculta",
+        "geometry_libraries",
+        "bake_config",
+        "baker_script",
+        "decal_script",
+        "post_bake_script",
+        "output_stem",
+        "bake_no_webp",
+        "dfm_process",
+        "emit_ecad",
+        "ecad_runner",
+        "ecad_strict",
+    ];
+
+    if let Some(meta) = root.get("meta").and_then(|v| v.as_table()) {
+        if let Some(units) = meta.get("units").and_then(|v| v.as_str()) {
+            if !VALID_UNITS.contains(&units) {
+                found += 1;
+                report.error(
+                    "invalid_schema",
+                    path,
+                    format!("[meta].units = '{units}' is invalid. Valid values: mm, cm, m."),
+                );
+            }
+        }
+    }
+
+    if let Some(parts) = root.get("parts").and_then(|v| v.as_array()) {
+        for (i, part) in parts.iter().enumerate() {
+            let Some(tbl) = part.as_table() else {
+                continue;
+            };
+            let id = tbl
+                .get("id")
+                .and_then(|v| v.as_str())
+                .map(|s| format!("part '{s}'"))
+                .unwrap_or_else(|| format!("parts[{i}]"));
+            if let Some(mc) = tbl.get("material_class").and_then(|v| v.as_str()) {
+                if !VALID_MATERIALS.contains(&mc) {
+                    found += 1;
+                    report.error(
+                        "invalid_schema",
+                        path,
+                        format!(
+                            "{id}: unknown material_class '{mc}'. Canonical values: matte_polymer, glossy_polymer, anodized_metal, brushed_steel, dark_rubber, pcb_fr4, battery_cell, copper_gold, glass_optic, emissive_led, team_paint, concrete_stone."
+                        ),
+                    );
+                }
+            }
+            if let Some(role) = tbl.get("role").and_then(|v| v.as_str()) {
+                if !VALID_ROLES.contains(&role) {
+                    found += 1;
+                    report.error(
+                        "invalid_schema",
+                        path,
+                        format!(
+                            "{id}: unknown role '{role}'. Canonical values: shell_outer, shell_lid, internal, removable, non_manufactured, fastener, port_hardware, optics, structure."
+                        ),
+                    );
+                }
+            }
+            if let Some(shape) = tbl.get("shape").and_then(|v| v.as_str()) {
+                if !VALID_SHAPES.contains(&shape) {
+                    found += 1;
+                    report.error(
+                        "invalid_schema",
+                        path,
+                        format!(
+                            "{id}: unknown shape '{shape}'. Valid values: box, rounded_box, cylinder, capsule, sphere."
+                        ),
+                    );
+                }
+            }
+            if let Some(dl) = tbl.get("detail_level").and_then(|v| v.as_str()) {
+                if !VALID_DETAIL_LEVELS.contains(&dl) {
+                    found += 1;
+                    report.error(
+                        "invalid_schema",
+                        path,
+                        format!("{id}: unknown detail_level '{dl}'. Valid values: proxy, shell, expanded."),
+                    );
+                }
+            }
+            if let Some(prov) = tbl.get("provenance").and_then(|v| v.as_str()) {
+                if !VALID_PROVENANCE.contains(&prov.to_ascii_lowercase().as_str()) {
+                    found += 1;
+                    report.error(
+                        "invalid_schema",
+                        path,
+                        format!("{id}: unknown provenance '{prov}'. Valid values: MEASURED, INFERRED, SOLVED, STANDARD."),
+                    );
+                }
+            }
+        }
+    }
+
+    if let Some(joints) = root.get("joints").and_then(|v| v.as_array()) {
+        for (i, joint) in joints.iter().enumerate() {
+            let Some(tbl) = joint.as_table() else {
+                continue;
+            };
+            let id = tbl
+                .get("id")
+                .and_then(|v| v.as_str())
+                .map(|s| format!("joint '{s}'"))
+                .unwrap_or_else(|| format!("joints[{i}]"));
+            if let Some(kind) = tbl.get("kind").and_then(|v| v.as_str()) {
+                if !VALID_JOINT_KINDS.contains(&kind) {
+                    found += 1;
+                    report.error(
+                        "invalid_schema",
+                        path,
+                        format!(
+                            "{id}: unknown joint kind '{kind}'. Valid values: hinge, slide, pop_pivot, spin, screw, oscillate, bayonet."
+                        ),
+                    );
+                }
+            }
+            if let Some(mp) = tbl.get("motion_profile").and_then(|v| v.as_str()) {
+                if !VALID_MOTION_PROFILES.contains(&mp) {
+                    found += 1;
+                    report.error(
+                        "invalid_schema",
+                        path,
+                        format!(
+                            "{id}: unknown motion_profile '{mp}'. Valid values: ping_pong, momentary, continuous, ratchet_step, flyback."
+                        ),
+                    );
+                }
+            }
+        }
+    }
+
+    if let Some(build) = root.get("build").and_then(|v| v.as_table()) {
+        for k in build.keys() {
+            if !VALID_BUILD_KEYS.contains(&k.as_str()) {
+                found += 1;
+                report.error(
+                    "invalid_schema",
+                    path,
+                    format!(
+                        "[build]: unknown key '{k}'. Valid keys: root_sculta, geometry_libraries, bake_config, output_stem, dfm_process, bake_no_webp, emit_ecad, ecad_strict."
+                    ),
+                );
+            }
+        }
+    }
+
+    if let Some(sim) = root.get("sim").and_then(|v| v.as_table()) {
+        const VALID_TRIGGERS: &[&str] = &[
+            "joint_press",
+            "joint_release",
+            "joint_hold",
+            "joint_value",
+            "joint_delta",
+            "state_change",
+            "tick",
+        ];
+        if let Some(vars) = sim.get("vars").and_then(|v| v.as_array()) {
+            for (i, v) in vars.iter().enumerate() {
+                if let Some(tbl) = v.as_table() {
+                    if tbl.get("id").is_none() && tbl.get("name").is_some() {
+                        found += 1;
+                        report.error(
+                            "invalid_schema",
+                            path,
+                            format!("sim.vars[{i}]: uses 'name' instead of 'id' — rename 'name' to 'id'."),
+                        );
+                    }
+                }
+            }
+        }
+        for section in ["rules", "audio"] {
+            if let Some(items) = sim.get(section).and_then(|v| v.as_array()) {
+                for (i, item) in items.iter().enumerate() {
+                    if let Some(trig) = item.as_table().and_then(|t| t.get("trigger")).and_then(|v| v.as_str()) {
+                        if !VALID_TRIGGERS.contains(&trig) {
+                            found += 1;
+                            report.error(
+                                "invalid_schema",
+                                path,
+                                format!("sim.{section}[{i}]: unknown trigger '{trig}'. Valid triggers: {}.", VALID_TRIGGERS.join(", ")),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(displays) = sim.get("displays").and_then(|v| v.as_array()) {
+            for (di, d) in displays.iter().enumerate() {
+                if let Some(widgets) = d.as_table().and_then(|t| t.get("widgets")).and_then(|v| v.as_array()) {
+                    for (wi, w) in widgets.iter().enumerate() {
+                        if let Some(kind) = w.as_table().and_then(|t| t.get("kind")).and_then(|v| v.as_str()) {
+                            if !VALID_SIM_WIDGET_KINDS.contains(&kind) {
+                                found += 1;
+                                let extra = if kind == "value" || kind == "label" {
+                                    " — use kind = \"text\" with bind = \"<var_id>\""
+                                } else {
+                                    ""
+                                };
+                                report.error(
+                                    "invalid_schema",
+                                    path,
+                                    format!("sim.displays[{di}].widgets[{wi}]: unknown widget kind '{kind}'{extra}."),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    found
+}
+
+const VALID_SIM_WIDGET_KINDS: &[&str] = &[
+    "viewfinder_sim",
+    "photo_gallery",
+    "histogram",
+    "meter_scale",
+    "waveform",
+    "vu_meter",
+    "spectrum_fft",
+    "oscilloscope",
+    "dial_gauge",
+    "analog_gauge",
+    "radar",
+    "horizon",
+    "seven_seg",
+    "bar",
+    "badge",
+    "timecode",
+    "text",
+    "icon_toggle",
+    "divider",
+    "rect",
+    "flash_overlay",
+];
+
+fn validate_sim_displays_preflight(path: &Path, spec: &BlueprintSpec, report: &mut PreflightReport) {
+    let Some(sim) = spec.sim.as_ref() else {
+        return;
+    };
+    for d in &sim.displays {
+        for (wi, w) in d.widgets.iter().enumerate() {
+            if !VALID_SIM_WIDGET_KINDS.contains(&w.kind.as_str()) {
+                let extra = if w.kind == "value" || w.kind == "label" {
+                    " — use kind = \"text\" with bind = \"<var_id>\""
+                } else {
+                    ""
+                };
+                report.error(
+                    "invalid_sim_widget",
+                    path,
+                    format!(
+                        "display '{}' widgets[{wi}]: unsupported kind '{}'{} (valid: text, bar, badge, seven_seg, dial_gauge, analog_gauge, meter_scale, waveform, vu_meter, spectrum_fft, oscilloscope, histogram, viewfinder_sim, photo_gallery, radar, horizon, timecode, icon_toggle, divider, rect, flash_overlay).",
+                        d.id, w.kind, extra
+                    ),
+                );
+            }
+        }
+    }
+}
+
+fn validate_sculta_common_pitfalls(path: &Path, source: &str, report: &mut PreflightReport) {
+    for (idx, raw_line) in source.lines().enumerate() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() || line.starts_with("def ") {
+            continue;
+        }
+        let lineno = idx + 1;
+        for macro_name in ["bd_finish(", "bd_lit(", "bd_glass(", "bd_spun(", "bd_organic(", "bd_translucent(", "bd_faceted("] {
+            if line.contains(&format!("| {macro_name}")) || line.contains(&format!("|{macro_name}")) {
+                report.issue(
+                    true,
+                    "invalid_sculta_pipe",
+                    path,
+                    Some(lineno),
+                    format!(
+                        "'{macro_name}...)' is a prefix helper function, not a pipe operator — call {macro_name}solid, ...) instead of `| {macro_name}...)`."
+                    ),
+                );
+            }
+        }
+        let uses_color_fn = ["bd_finish(", "bd_lit(", "bd_glass(", "bd_spun(", "bd_organic(", "mat("]
+            .iter()
+            .any(|f| line.contains(f));
+        if uses_color_fn {
+            if let Some(pos) = line.find("\"#") {
+                let tail = &line[pos + 2..];
+                let hex_len = tail.bytes().take_while(|b| b.is_ascii_hexdigit()).count();
+                if (hex_len == 6 || hex_len == 8) && tail.as_bytes().get(hex_len) == Some(&b'"') {
+                    report.issue(
+                        true,
+                        "invalid_sculta_color",
+                        path,
+                        Some(lineno),
+                        "Sculta mat()/bd_finish() expects normalized RGB float tuples `(r, g, b)` in 0.0..1.0, not a `#hex` string.",
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn srgb_hex_to_linear_luma(hex: &str) -> Option<f64> {
+    let h = hex.trim().trim_start_matches('#');
+    if h.len() != 6 {
+        return None;
+    }
+    let r = u8::from_str_radix(&h[0..2], 16).ok()? as f64 / 255.0;
+    let g = u8::from_str_radix(&h[2..4], 16).ok()? as f64 / 255.0;
+    let b = u8::from_str_radix(&h[4..6], 16).ok()? as f64 / 255.0;
+    let to_lin = |c: f64| if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) };
+    Some(0.2126 * to_lin(r) + 0.7152 * to_lin(g) + 0.0722 * to_lin(b))
+}
+
+fn preflight_pbr_bounds(mc: &MaterialClass) -> (f64, f64, f64, f64, f64, f64) {
+    // (luma_min, luma_max, rough_min, rough_max, metal_min, metal_max) — synced with verify_tex.rs
+    match mc {
+        MaterialClass::MattePolymer => (0.03, 0.92, 0.30, 0.95, 0.0, 0.15),
+        MaterialClass::GlossyPolymer => (0.03, 0.96, 0.04, 0.42, 0.0, 0.20),
+        MaterialClass::AnodizedMetal => (0.04, 0.92, 0.16, 0.65, 0.45, 1.0),
+        MaterialClass::BrushedSteel => (0.12, 0.96, 0.08, 0.55, 0.65, 1.0),
+        MaterialClass::DarkRubber => (0.01, 0.30, 0.48, 0.98, 0.0, 0.10),
+        MaterialClass::PcbFr4 => (0.02, 0.55, 0.25, 0.85, 0.0, 0.45),
+        MaterialClass::BatteryCell => (0.10, 0.92, 0.18, 0.72, 0.20, 1.0),
+        MaterialClass::CopperGold => (0.20, 0.98, 0.05, 0.48, 0.75, 1.0),
+        MaterialClass::GlassOptic => (0.02, 1.0, 0.0, 0.28, 0.0, 0.25),
+        MaterialClass::EmissiveLed => (0.10, 1.0, 0.0, 0.80, 0.0, 0.30),
+        MaterialClass::TeamPaint => (0.15, 0.85, 0.25, 0.85, 0.0, 0.45),
+        MaterialClass::ConcreteStone => (0.06, 0.80, 0.65, 1.0, 0.0, 0.08),
+    }
+}
+
+fn validate_bake_config_preflight(
+    path: &Path,
+    spec: Option<&BlueprintSpec>,
+    report: &mut PreflightReport,
+) {
+    if !path.is_file() {
+        return;
+    }
+    let raw = match fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) => {
+            report.error("invalid_bake_config", path, format!("Cannot read bake config: {e}"));
+            return;
+        }
+    };
+    let val: serde_json::Value = match serde_json::from_str(&raw) {
+        Ok(v) => v,
+        Err(e) => {
+            report.error("invalid_bake_config", path, format!("Invalid JSON in bake config: {e}"));
+            return;
+        }
+    };
+    let Some(root) = val.as_object() else {
+        report.error("invalid_bake_config", path, "bake_config.json root must be a JSON object.");
+        return;
+    };
+    const ALLOWED_BAKE_TOP: &[&str] = &[
+        "preset",
+        "resolution",
+        "size",
+        "res",
+        "group_mode",
+        "split_patterns",
+        "atlas_groups",
+        "layers",
+        "ao_scope",
+        "ao_dirs",
+        "ao_samples",
+        "ao_sm_res",
+        "ao_strength",
+        "ao_bias",
+        "ao_distance",
+        "env_calibration",
+        "macro_mottle",
+        "dust",
+        "wear",
+        "grime",
+        "interior_layers",
+        "isolated_ao_layers",
+        "exclude_from_atlas",
+        "part_styles",
+        "styles",
+        "decals",
+        "max_density_ratio",
+        "auto_balance_texels",
+        "decal_uv_boost",
+        "uv_margin",
+        "padding",
+        "webp",
+        "no_webp",
+        "threads",
+        "seed",
+        "emissive_boost",
+        "cache",
+        "note",
+        "comment",
+    ];
+    for k in root.keys() {
+        let hint = match k.as_str() {
+            "materials" | "material_styles" | "parts" => {
+                Some("use \"part_styles\" (object keyed by part/mesh name, e.g. {\"upper_chassis\": {\"finish\": \"bead_blasted\", \"color\": \"#383d46\"}})")
+            }
+            "decal" => Some("use \"decals\" (array of decal objects)"),
+            "atlases" | "groups" => Some("use \"atlas_groups\""),
+            "exclude" | "excluded" => Some("use \"exclude_from_atlas\""),
+            _ => None,
+        };
+        if let Some(h) = hint {
+            report.error(
+                "invalid_bake_config",
+                path,
+                format!("Top-level key '{k}' in bake_config.json is ignored by bluedraft-baker — {h}."),
+            );
+        } else if !ALLOWED_BAKE_TOP.contains(&k.as_str()) {
+            report.issue(
+                false,
+                "unknown_bake_config_key",
+                path,
+                None,
+                format!("Unrecognized top-level key '{k}' in bake_config.json (check spelling; valid keys include preset, resolution, atlas_groups, part_styles, exclude_from_atlas, decals)."),
+            );
+        }
+    }
+    if let (Some(sp), Some(styles)) = (spec, root.get("part_styles").and_then(|v| v.as_object())) {
+        // The native builder automatically excludes GlassOptic parts, even
+        // when a manual list exists. Check its shape, not redundant membership.
+        if let Some(value) = root.get("exclude_from_atlas") {
+            if !value.as_array().is_some_and(|a| a.iter().all(|v| v.is_string())) {
+                report.error("invalid_bake_config", path, "exclude_from_atlas must be an array of names or patterns.");
+            }
+        }
+        for (style_key, style_val) in styles {
+            let Some(so) = style_val.as_object() else { continue };
+            let matched_part = sp.parts.iter().find(|p| {
+                p.id == *style_key || p.mesh_patterns.iter().any(|m| m == style_key)
+            });
+            let Some(part) = matched_part else { continue };
+            let Some(ref mc) = part.material_class else { continue };
+            // Respect explicit [[material_rules]] overrides in the blueprint
+            let has_override = sp.material_rules.iter().any(|r| {
+                r.part_or_material == part.id || r.part_or_material == *style_key
+            });
+            if has_override {
+                continue;
+            }
+            let (lmin, lmax, rmin, rmax, mmin, mmax) = preflight_pbr_bounds(mc);
+            if let Some(hex) = so.get("color").and_then(|v| v.as_str()) {
+                if let Some(luma) = srgb_hex_to_linear_luma(hex) {
+                    if luma < lmin || luma > lmax {
+                        report.error(
+                            "pbr_preflight_albedo",
+                            path,
+                            format!(
+                                "part_styles.{style_key} color '{hex}' (linear luma {luma:.3}) is outside [{lmin:.2}..{lmax:.2}] for {mc:?} — adjust hex brightness before baking."
+                            ),
+                        );
+                    }
+                }
+            }
+            if let Some(rough) = so.get("roughness").and_then(|v| v.as_f64()) {
+                if rough < rmin || rough > rmax {
+                    report.error(
+                        "pbr_preflight_roughness",
+                        path,
+                        format!(
+                            "part_styles.{style_key} roughness {rough:.2} is outside [{rmin:.2}..{rmax:.2}] for {mc:?}."
+                        ),
+                    );
+                }
+            }
+            if let Some(metal) = so.get("metallic").and_then(|v| v.as_f64()) {
+                // Account for 8-bit ORM quantization (-0.004) at the exact lower bound
+                let quant_m = ((metal * 255.0).round() / 255.0).clamp(0.0, 1.0);
+                if quant_m < mmin - 1e-4 || quant_m > mmax + 1e-4 {
+                    report.error(
+                        "pbr_preflight_metallic",
+                        path,
+                        format!(
+                            "part_styles.{style_key} metallic {metal:.2} (8-bit {quant_m:.3}) is outside [{mmin:.2}..{mmax:.2}] for {mc:?}."
+                        ),
+                    );
+                }
+            }
+            if matches!(mc, MaterialClass::GlassOptic) {
+                let alpha = so.get("alpha").and_then(|v| v.as_f64()).unwrap_or(1.0);
+                let trans = so.get("transmission").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                let is_direct = so.get("direct_material").and_then(|v| v.as_bool()).unwrap_or(false);
+                if !is_direct && alpha >= 0.95 && trans < 0.05 {
+                    report.error(
+                        "pbr_preflight_glass",
+                        path,
+                        format!(
+                            "GlassOptic part '{style_key}' needs an optical style such as `direct_material: true, alpha_mode: \"BLEND\", alpha: 0.12, transmission: 1.0` in bake_config.json."
+                        ),
+                    );
+                }
+            }
+        }
+    }
+    let Some(decals_val) = root.get("decals") else {
+        return;
+    };
+    let Some(decals) = decals_val.as_array() else {
+        report.error("invalid_bake_config", path, "'decals' in bake_config.json must be a JSON array.");
+        return;
+    };
+
+    const ALLOWED_DECAL_KEYS: &[&str] = &[
+        "name",
+        "map",
+        "target_part",
+        "target_layer",
+        "target_material",
+        "at",
+        "normal",
+        "up",
+        "right",
+        "origin",
+        "size",
+        "preset",
+        "kind",
+        "opacity",
+        "roughness",
+        "metallic",
+        "rotation",
+        "flip_u",
+        "flip_v",
+        "emissive",
+        "emissive_boost",
+        "anchor",
+        "part",
+        "blend",
+        "margin",
+        "min_ndot",
+        "scuff",
+    ];
+    let base_dir = path.parent().unwrap_or(Path::new("."));
+
+    for (idx, d) in decals.iter().enumerate() {
+        let Some(obj) = d.as_object() else {
+            report.error("invalid_bake_config", path, format!("decals[{idx}] must be a JSON object."));
+            continue;
+        };
+        let label = obj
+            .get("name")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(|s| format!("decal '{s}'"))
+            .unwrap_or_else(|| format!("decals[{idx}]"));
+
+        for k in obj.keys() {
+            let hint = match k.as_str() {
+                "image" | "path" | "file" | "texture" | "src" => {
+                    Some("use \"map\": \"decals/file.png\"")
+                }
+                "center" | "pos" | "position" => {
+                    Some("use \"at\": [x, y, z] (meters, Y-up)")
+                }
+                "width" | "height" | "depth" => {
+                    Some("use \"size\": [width_m, height_m, depth_m]")
+                }
+                "layer" => Some("use \"target_layer\""),
+                "material" => Some("use \"target_material\""),
+                _ => None,
+            };
+            if let Some(h) = hint {
+                report.error(
+                    "invalid_bake_config",
+                    path,
+                    format!("{label}: unknown key '{k}' — {h}."),
+                );
+            } else if !ALLOWED_DECAL_KEYS.contains(&k.as_str()) {
+                report.error(
+                    "invalid_bake_config",
+                    path,
+                    format!(
+                        "{label}: unknown key '{k}'. Valid keys: name, map, target_part, at, normal, up, size, preset."
+                    ),
+                );
+            }
+        }
+        if obj.get("part").is_some()
+            && obj.get("target_part").is_none()
+            && obj.get("at").is_some()
+        {
+            report.error(
+                "invalid_bake_config",
+                path,
+                format!(
+                    "{label}: uses 'part' with explicit 'at' — rename 'part' to 'target_part' so the baker binds it to that mesh."
+                ),
+            );
+        }
+        match obj.get("map").and_then(|v| v.as_str()) {
+            None | Some("") => {
+                report.error(
+                    "invalid_bake_config",
+                    path,
+                    format!("{label}: missing required 'map' texture path."),
+                );
+            }
+            Some(rel) => {
+                let map_path = base_dir.join(rel);
+                if !map_path.is_file() {
+                    report.error(
+                        "missing_decal_map",
+                        &map_path,
+                        format!("{label}: decal map '{rel}' does not exist."),
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn validate_production_plan_preflight(
+    path: &Path,
+    spec: Option<&BlueprintSpec>,
+    report: &mut PreflightReport,
+) {
+    if !path.is_file() {
+        return;
+    }
+    let raw = match fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) => {
+            report.error("invalid_production_plan", path, format!("Cannot read production plan: {e}"));
+            return;
+        }
+    };
+    let val: serde_json::Value = match serde_json::from_str(&raw) {
+        Ok(v) => v,
+        Err(e) => {
+            report.error("invalid_production_plan", path, format!("Invalid JSON in production.json: {e}"));
+            return;
+        }
+    };
+    let Some(obj) = val.as_object() else {
+        report.error("invalid_production_plan", path, "production.json root must be a JSON object.");
+        return;
+    };
+    let valid_clips: BTreeSet<String> = spec
+        .map(|s| {
+            s.sequences
+                .iter()
+                .map(|sq| format!("seq_{}", sq.id))
+                .chain(s.joints.iter().map(|j| format!("joint_{}", j.id)))
+                .collect()
+        })
+        .unwrap_or_default();
+    const ALLOWED_TOP: &[&str] = &["poses", "views", "include", "edit", "reel"];
+    let root_bindings: Option<Vec<String>> = report
+        .geometry
+        .first()
+        .filter(|g| g.kind == "sculta")
+        .map(|g| g.bindings.iter().cloned().collect());
+    for (k, v) in obj {
+        if !ALLOWED_TOP.contains(&k.as_str()) {
+            report.error(
+                "invalid_production_plan",
+                path,
+                format!(
+                    "Unknown top-level key '{k}' in production.json. Allowed keys: poses, views, include, edit, reel."
+                ),
+            );
+            continue;
+        }
+        if k == "reel" {
+            if !v.is_boolean() && !v.is_object() {
+                report.error(
+                    "invalid_production_plan",
+                    path,
+                    "'reel' in production.json must be a boolean or an options object.",
+                );
+            }
+            continue;
+        }
+        if k == "edit" {
+            if v.as_str() == Some("auto") {
+                continue;
+            }
+            let Some(eo) = v.as_object() else {
+                report.error(
+                    "invalid_production_plan",
+                    path,
+                    "'edit' in production.json must be \"auto\" or an object mapping variable names to numbers (e.g. {\"W\": 80.0}).",
+                );
+                continue;
+            };
+            if eo.is_empty() {
+                report.error(
+                    "invalid_production_plan",
+                    path,
+                    "'edit' in production.json must specify at least one numeric blueprint variable.",
+                );
+            }
+            for (ek, ev) in eo {
+                if !ev.as_f64().is_some_and(|n| n.is_finite()) {
+                    report.error(
+                        "invalid_production_plan",
+                        path,
+                        format!("edit.{ek} must be a finite number (use {{\"W\": 80.0}}, not {{\"var\":\"W\",\"value\":80.0}})."),
+                    );
+                } else if let Some(sp) = spec {
+                    if !sp.vars.contains_key(ek) {
+                        report.error(
+                            "invalid_production_plan",
+                            path,
+                            format!("edit.{ek} is not declared under [vars] in the blueprint."),
+                        );
+                    } else if let Some(ref bindings) = root_bindings {
+                        if !bindings.iter().any(|b| b == ek) {
+                            report.error(
+                                "invalid_production_plan",
+                                path,
+                                format!(
+                                    "edit.{ek} is declared in [vars] but not directly bound in root .sculta (`# @bluedraft {ek}`). Directly bound variables: [{}].",
+                                    bindings.join(", ")
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        let Some(arr) = v.as_array() else {
+            report.error(
+                "invalid_production_plan",
+                path,
+                format!("'{k}' in production.json must be an array (up to 32 items)."),
+            );
+            continue;
+        };
+        if arr.len() > 32 {
+            report.error(
+                "invalid_production_plan",
+                path,
+                format!("'{k}' in production.json has {} items (maximum 32).", arr.len()),
+            );
+        }
+        if k == "views" {
+            for (i, item) in arr.iter().enumerate() {
+                if !item.as_str().is_some_and(|s| s.ends_with(".jolt")) {
+                    report.error(
+                        "invalid_production_plan",
+                        path,
+                        format!("views[{i}] in production.json must be a local .jolt filename string (omit 'views' to use default hero/rear/four renders)."),
+                    );
+                }
+            }
+        }
+        if k == "poses" {
+            for (i, p) in arr.iter().enumerate() {
+                let Some(po) = p.as_object() else {
+                    report.error("invalid_production_plan", path, format!("poses[{i}] must be an object."));
+                    continue;
+                };
+                if po.get("name").and_then(|x| x.as_str()).is_none_or(|s| s.is_empty()) {
+                    report.error("invalid_production_plan", path, format!("poses[{i}] requires non-empty string 'name'."));
+                }
+                match po.get("clip").and_then(|x| x.as_str()) {
+                    None | Some("") => {
+                        report.error("invalid_production_plan", path, format!("poses[{i}] requires non-empty string 'clip'."));
+                    }
+                    Some(clip) if !valid_clips.is_empty() && !valid_clips.contains(clip) => {
+                        let suggestion = if valid_clips.contains(&format!("seq_{clip}")) {
+                            format!(" (did you mean \"seq_{clip}\"? )")
+                        } else if valid_clips.contains(&format!("joint_{clip}")) {
+                            format!(" (did you mean \"joint_{clip}\"? )")
+                        } else {
+                            String::new()
+                        };
+                        report.error(
+                            "invalid_production_plan",
+                            path,
+                            format!(
+                                "poses[{i}].clip '{clip}' does not match any animated GLB clip{suggestion}. Valid clips: {}.",
+                                valid_clips.iter().cloned().collect::<Vec<_>>().join(", ")
+                            ),
+                        );
+                    }
+                    _ => {}
+                }
+                if po.get("time").and_then(|x| x.as_f64()).is_none_or(|t| !t.is_finite() || t < 0.0) {
+                    report.error("invalid_production_plan", path, format!("poses[{i}] requires nonnegative numeric 'time'."));
+                }
+            }
+        }
     }
 }

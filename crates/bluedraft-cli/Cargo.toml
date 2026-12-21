@@ -12,6 +12,8 @@ name = "bluedraft"
 path = "src/main.rs"
 
 [dependencies]
+bluedraft-rig.workspace = true
+bluedraft-mechanics.workspace = true
 bluedraft-environment.workspace = true
 anyhow.workspace = true
 bluedraft-core.workspace = true

@@ -28,16 +28,24 @@ fn rounded_frame(n: u32) -> String {
     )
 }
 
-pub fn write(path: &Path, segments: u32) -> Result<()> {
+pub fn write_silent(path: &Path, segments: u32) -> Result<()> {
     ensure!(
         (2..=32).contains(&segments),
         "choose 2 to 32 segments per rounded corner"
     );
     let mut source = include_str!("kit.sculta").to_owned();
+    if !source.ends_with('\n') {
+        source.push('\n');
+    }
     source.push_str(&rounded_frame(segments));
     File::create_new(path)
         .with_context(|| format!("create a new geometry library at {}", path.display()))?
         .write_all(source.as_bytes())?;
+    Ok(())
+}
+
+pub fn write(path: &Path, segments: u32) -> Result<()> {
+    write_silent(path, segments)?;
     println!(
         "Saved {}. Add its project-relative path to [build].geometry_libraries.",
         path.display()

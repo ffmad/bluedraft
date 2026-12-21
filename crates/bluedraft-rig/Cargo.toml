@@ -1,0 +1,13 @@
+[package]
+name = "bluedraft-rig"
+description = "Canonical BlueDraft structural-kinematic rig IR, capability/beat performance compiler, surface pins, pure-Rust video observation, and pre-cut rigid load evaluation"
+edition.workspace = true
+version.workspace = true
+license-file.workspace = true
+repository.workspace = true
+readme.workspace = true
+
+[dependencies]
+glam.workspace = true
+serde.workspace = true
+serde_json.workspace = true

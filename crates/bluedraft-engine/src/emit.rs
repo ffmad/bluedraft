@@ -107,12 +107,31 @@ pub fn emit_sculta_params(solved: &SolvedBlueprint) -> String {
 
 /// Emit crisp cyanotype technical 3-view + internal section blueprint SVG.
 pub fn emit_blueprint_svg(solved: &SolvedBlueprint) -> String {
+    emit_blueprint_svg_with_mass(solved, None)
+}
+
+pub fn emit_blueprint_svg_with_mass(
+    solved: &SolvedBlueprint,
+    measured_mass_g: Option<f64>,
+) -> String {
     let w = 1280.0_f64;
     let h = 820.0_f64;
     let u = solved.units.label();
 
     let env = &solved.envelope;
-    let max_span = env.width.max(env.height).max(env.depth).max(1.0);
+    let max_up_slide = solved
+        .joints
+        .iter()
+        .filter(|j| matches!(j.kind, JointKind::Slide))
+        .map(|j| {
+            let ax_len = (j.axis[0] * j.axis[0] + j.axis[1] * j.axis[1] + j.axis[2] * j.axis[2])
+                .sqrt()
+                .max(1e-6);
+            let uy = j.axis[1] / ax_len;
+            (j.range[1] * uy).max(j.range[0] * uy).max(0.0)
+        })
+        .fold(0.0_f64, f64::max);
+    let max_span = env.width.max(env.height + max_up_slide * 0.92).max(env.depth).max(1.0);
     let scale = 250.0 / max_span;
 
     // 3 viewport centers: Front Elevation (left), Side Section (center-right), Top Plan (bottom-left)
@@ -139,15 +158,18 @@ pub fn emit_blueprint_svg(solved: &SolvedBlueprint) -> String {
 <rect width="{w}" height="{h}" fill="#0c1b2e"/>
 <rect x="16" y="16" width="{bw}" height="{bh}" fill="url(#gridBig)" stroke="#4ea8de" stroke-width="1.8"/>
 <text x="34" y="46" fill="#e6f4ff" font-family="ui-monospace, Menlo, monospace" font-size="18" font-weight="bold">BLUEDRAFT ENGINEERING BLUEPRINT // {name}</text>
-<text x="34" y="66" fill="#7ec8ff" font-family="ui-monospace, Menlo, monospace" font-size="12">ENVELOPE: {ew:.1} × {eh:.1} × {ed:.1} {u}  |  WALL: {wt:.2} {u}  |  MASS: {mass:.1} g  |  CONSTRAINTS: {status}</text>"##,
+<text x="34" y="66" fill="#7ec8ff" font-family="ui-monospace, Menlo, monospace" font-size="12">ENVELOPE: {ew:.1} × {eh:.1} × {ed:.1} {u}  |  WALL: {wt:.2} {u}  |  MASS: {mass_str}  |  CONSTRAINTS: {status}</text>"##,
         bw = w - 32.0,
         bh = h - 32.0,
         name = xml_escape(&solved.name.to_uppercase()),
-        ew = env.width,
-        eh = env.height,
-        ed = env.depth,
+        ew = (env.width * 10.0).round() / 10.0,
+        eh = (env.height * 10.0).round() / 10.0,
+        ed = (env.depth * 10.0).round() / 10.0,
         wt = env.wall_thickness,
-        mass = solved.mass_balance.total_mass_g,
+        mass_str = match measured_mass_g {
+            Some(m) => format!("{m:.1} g (MESH)"),
+            None => format!("{:.1} g (EST)", solved.mass_balance.total_mass_g),
+        },
         status = if solved.passed {
             format!("ALL {} PASS", solved.constraints.len())
         } else {
@@ -285,6 +307,7 @@ pub fn emit_blueprint_svg(solved: &SolvedBlueprint) -> String {
     }
 
     // Draw joint hinge pivots + kinematic open-state ghost outlines in Side View
+    let mut used_slide_ys: Vec<f64> = Vec::new();
     for j in &solved.joints {
         let px = side_cx + j.pivot[2] * scale;
         let py = side_base_y - j.pivot[1] * scale;
@@ -307,12 +330,95 @@ pub fn emit_blueprint_svg(solved: &SolvedBlueprint) -> String {
                     );
                 }
             }
+            let side_right_edge = side_cx + env.depth * 0.5 * scale;
+            let label_x = (side_right_edge + 18.0).max(px + 14.0);
+            let mut label_y = (py - 8.0).max(side_base_y - env.height * scale - 10.0);
+            for _ in 0..8 {
+                if used_slide_ys.iter().any(|&y| (y - label_y).abs() < 16.0) {
+                    label_y += 16.0;
+                } else {
+                    break;
+                }
+            }
+            used_slide_ys.push(label_y);
             let _ = writeln!(
                 svg,
-                r##"<text x="{:.1}" y="{:.1}" fill="#ffca3a" font-family="monospace" font-size="10">OPEN {:.0}°</text>"##,
-                px - 52.0,
-                py - 12.0,
-                j.range[1]
+                r##"<line x1="{px:.1}" y1="{py:.1}" x2="{lx0:.1}" y2="{ly0:.1}" stroke="#ffca3a" stroke-width="0.9" stroke-opacity="0.7"/>
+<text x="{label_x:.1}" y="{label_y:.1}" fill="#ffca3a" font-family="monospace" font-size="10">OPEN {:.0}°</text>"##,
+                j.range[1],
+                lx0 = label_x - 4.0,
+                ly0 = label_y - 3.0,
+            );
+        } else if matches!(j.kind, JointKind::Slide) {
+            let xf = j.transform_at(j.range[1]);
+            for pid in &j.part_ids {
+                if let Some(p) = solved.parts.iter().find(|pp| pp.id == *pid) {
+                    let b = p.transformed_aabb(xf);
+                    // Side view ghost
+                    let _ = writeln!(
+                        svg,
+                        r##"<rect x="{:.1}" y="{:.1}" width="{:.1}" height="{:.1}" fill="none" stroke="#ffca3a" stroke-width="1.3" stroke-dasharray="4,3"/>"##,
+                        side_cx + b.min[2] * scale,
+                        side_base_y - b.max[1] * scale,
+                        (b.max[2] - b.min[2]) * scale,
+                        (b.max[1] - b.min[1]) * scale
+                    );
+                    // Front view ghost
+                    let _ = writeln!(
+                        svg,
+                        r##"<rect x="{:.1}" y="{:.1}" width="{:.1}" height="{:.1}" fill="none" stroke="#ffca3a" stroke-width="1.1" stroke-dasharray="4,3" stroke-opacity="0.75"/>"##,
+                        front_cx + b.min[0] * scale,
+                        front_base_y - b.max[1] * scale,
+                        (b.max[0] - b.min[0]) * scale,
+                        (b.max[1] - b.min[1]) * scale
+                    );
+                }
+            }
+            let len = (j.axis[0] * j.axis[0] + j.axis[1] * j.axis[1] + j.axis[2] * j.axis[2])
+                .sqrt()
+                .max(1e-6);
+            let dz = (j.axis[2] / len) * j.range[1] * scale;
+            let dy = -(j.axis[1] / len) * j.range[1] * scale;
+            let tx = px + dz;
+            let ty = py + dy;
+            let side_right_edge = side_cx + env.depth * 0.5 * scale;
+            let label_x = (side_right_edge + 18.0).max(tx + 12.0);
+            let mut label_y = if j.axis[1] < -0.5 { py - 6.0 } else { ty + 3.0 };
+            for _ in 0..8 {
+                if used_slide_ys.iter().any(|&y| (y - label_y).abs() < 16.0) {
+                    label_y += 16.0;
+                } else {
+                    break;
+                }
+            }
+            used_slide_ys.push(label_y);
+            // Disambiguate duplicate slide distances (e.g. lift_left / lift_right -> "(L)" / "(R)")
+            let same_range_count = solved
+                .joints
+                .iter()
+                .filter(|o| matches!(o.kind, JointKind::Slide) && (o.range[1] - j.range[1]).abs() < 0.05)
+                .count();
+            let suffix = if same_range_count > 1 {
+                let lower = j.id.to_lowercase();
+                if lower.contains("left") || lower.ends_with("_l") {
+                    " (L)".to_string()
+                } else if lower.contains("right") || lower.ends_with("_r") {
+                    " (R)".to_string()
+                } else {
+                    format!(" ({})", xml_escape(&j.id))
+                }
+            } else {
+                String::new()
+            };
+            let _ = writeln!(
+                svg,
+                r##"<line x1="{px:.1}" y1="{py:.1}" x2="{tx:.1}" y2="{ty:.1}" stroke="#ffca3a" stroke-width="1.8" stroke-dasharray="3,2"/>
+<circle cx="{tx:.1}" cy="{ty:.1}" r="3.2" fill="#ffca3a"/>
+<line x1="{tx:.1}" y1="{ty:.1}" x2="{lx0:.1}" y2="{ly0:.1}" stroke="#ffca3a" stroke-width="0.9" stroke-opacity="0.7"/>
+<text x="{label_x:.1}" y="{label_y:.1}" fill="#ffca3a" font-family="monospace" font-size="10">SLIDE {:+.0}{u}{suffix}</text>"##,
+                j.range[1],
+                lx0 = label_x - 4.0,
+                ly0 = label_y - 3.0,
             );
         }
     }
@@ -340,18 +446,22 @@ pub fn emit_blueprint_svg(solved: &SolvedBlueprint) -> String {
 <text x="{:.1}" y="{:.1}" fill="#b8e2ff" font-family="monospace" font-size="11">H = {:.1} {u}</text>"##,
         front_cx,
         front_base_y + 22.0,
-        env.width,
+        (env.width * 10.0).round() / 10.0,
         side_cx,
         side_base_y + 22.0,
-        env.depth,
+        (env.depth * 10.0).round() / 10.0,
         front_cx + env.width * 0.5 * scale + 12.0,
         front_base_y - env.height * 0.5 * scale,
-        env.height
+        (env.height * 10.0).round() / 10.0
     );
 
-    // Panel D: BOM + Constraints Summary
+    // Panel D: BOM + Constraints Summary (sorted by descending mass so heavy structural/internal parts always show,
+    // plus explicit "+N more parts" summary line when > 11 parts so BOM accounts for 100% of total mass)
     let mut row_y = 510.0;
-    for p in solved.parts.iter().take(12) {
+    let mut bom_parts: Vec<&crate::solve::SolvedPart> = solved.parts.iter().collect();
+    bom_parts.sort_by(|a, b| b.mass_g.partial_cmp(&a.mass_g).unwrap_or(std::cmp::Ordering::Equal));
+    let max_bom_rows = if bom_parts.len() > 12 { 11 } else { 12 };
+    for p in bom_parts.iter().take(max_bom_rows) {
         let _ = writeln!(
             svg,
             r##"<text x="504" y="{row_y:.1}" fill="#d8f0ff" font-family="monospace" font-size="10.5">• {id:<20} {sx:>5.1}×{sy:>5.1}×{sz:>5.1} {u}  [{mass:>5.1}g]  ({mat:?})</text>"##,
@@ -361,6 +471,15 @@ pub fn emit_blueprint_svg(solved: &SolvedBlueprint) -> String {
             sz = p.size[2],
             mass = p.mass_g,
             mat = p.material_class
+        );
+        row_y += 16.0;
+    }
+    if bom_parts.len() > max_bom_rows {
+        let rem_count = bom_parts.len() - max_bom_rows;
+        let rem_mass: f64 = bom_parts.iter().skip(max_bom_rows).map(|p| p.mass_g).sum();
+        let _ = writeln!(
+            svg,
+            r##"<text x="504" y="{row_y:.1}" fill="#8bb8dd" font-family="monospace" font-size="10.5">• +{rem_count} more parts         [{rem_mass:>5.1}g combined]</text>"##,
         );
         row_y += 16.0;
     }

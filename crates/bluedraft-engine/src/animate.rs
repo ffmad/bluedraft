@@ -159,6 +159,15 @@ pub fn inject_glb_animations(
     solved: &SolvedBlueprint,
     output_glb: &Path,
 ) -> Result<AnimateReport> {
+    inject_glb_with_ink(input_glb, solved, output_glb, &[])
+}
+
+pub fn inject_glb_with_ink(
+    input_glb: &Path,
+    solved: &SolvedBlueprint,
+    output_glb: &Path,
+    ink: &[crate::ink::Ink],
+) -> Result<AnimateReport> {
     let (mut root, mut bin) = read_glb_raw(input_glb)?;
     let scale_to_m = solved.units.to_meters();
 
@@ -384,6 +393,7 @@ pub fn inject_glb_animations(
         }
     }
 
+    crate::ink::apply(&mut root, solved, ink)?;
     write_glb_raw(output_glb, &mut root, &mut bin)?;
 
     Ok(AnimateReport {
@@ -533,7 +543,21 @@ fn build_joint_tracks(
     ))
 }
 
-fn ease_value(easing: Option<&str>, u: f64) -> f64 {
+/// Canonical rest value for a solved joint (shared by glTF clip export & `verify_geo`).
+pub fn joint_rest_value(j: &SolvedJoint) -> f64 {
+    j.initial.unwrap_or_else(|| {
+        if j.kind == JointKind::Oscillate {
+            0.5 * (j.range[0] + j.range[1])
+        } else if j.range[0] < 0.0 && j.range[1] > 0.0 {
+            0.0
+        } else {
+            j.range[0]
+        }
+    })
+}
+
+/// Exact easing curve used by sequence clip baking & geometric collision verification.
+pub fn ease_value(easing: Option<&str>, u: f64) -> f64 {
     let t = u.clamp(0.0, 1.0);
     match easing.unwrap_or("smooth") {
         "linear" => t,
@@ -561,22 +585,27 @@ fn ease_value(easing: Option<&str>, u: f64) -> f64 {
     }
 }
 
-fn build_sequence_clip(
-    root: &mut Value,
-    bin: &mut Vec<u8>,
-    seq: &SequenceSpec,
-    ordered_joints: &[SolvedJoint],
-    piv_lookup: &BTreeMap<String, (usize, DVec3, SolvedJoint)>,
-    scale_to_m: f64,
-) -> Result<(Vec<Value>, Vec<Value>)> {
+/// Exact emitted keyframe timestamps (`f32`) for a sequence clip in glTF export.
+pub fn sequence_emitted_times(seq: &SequenceSpec) -> Vec<f32> {
     let dur = seq.duration_s.max(0.5);
     let frames = ((dur * 24.0).ceil() as usize).clamp(25, 193);
     let mut times: Vec<f32> = Vec::with_capacity(frames);
     for f in 0..frames {
         times.push((dur * (f as f64 / (frames - 1) as f64)) as f32);
     }
+    times
+}
 
-    // Per-joint sampled timeline across all frames
+/// Shared canonical sequence evaluator used by BOTH `animate.rs` (glTF export) and
+/// `verify_geo.rs` (§5b composed sequence collision audit). Evaluates all step easings
+/// (`linear`, `smooth`, `snap`, `spring`, `pulse`), `JointKind::Oscillate`, and
+/// multi-pass `driven_by` chains (`gear` + `gate_joint`, `step`) identically.
+pub fn evaluate_sequence_samples(
+    seq: &SequenceSpec,
+    ordered_joints: &[SolvedJoint],
+    times: &[f64],
+) -> BTreeMap<String, Vec<f64>> {
+    let frames = times.len();
     let mut series: BTreeMap<String, Vec<f64>> = BTreeMap::new();
     let mut explicit_joints: BTreeSet<String> = BTreeSet::new();
     for st in &seq.steps {
@@ -584,11 +613,7 @@ fn build_sequence_clip(
     }
 
     for j in ordered_joints {
-        let rest = if j.kind == JointKind::Oscillate {
-            0.5 * (j.range[0] + j.range[1])
-        } else {
-            j.range[0]
-        };
+        let rest = joint_rest_value(j);
         let mut vals = vec![rest; frames];
         let mut steps_for_j: Vec<_> = seq.steps.iter().filter(|s| s.joint == j.id).collect();
         steps_for_j.sort_by(|a, b| {
@@ -597,13 +622,12 @@ fn build_sequence_clip(
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
 
-        for (fi, &t_f32) in times.iter().enumerate() {
-            let t = t_f32 as f64;
+        for (fi, &t) in times.iter().enumerate() {
             let mut cur = rest;
             for st in &steps_for_j {
                 let s_dur = st.duration_s.max(0.01);
-                let from_v = st.from.unwrap_or(cur);
-                let to_v = st.to.unwrap_or(j.range[1]);
+                let from_v = st.from.as_ref().and_then(|e| e.as_num()).unwrap_or(cur);
+                let to_v = st.to.as_ref().and_then(|e| e.as_num()).unwrap_or(j.range[1]);
                 if t < st.start_s {
                     continue;
                 }
@@ -688,6 +712,21 @@ fn build_sequence_clip(
             }
         }
     }
+
+    series
+}
+
+fn build_sequence_clip(
+    root: &mut Value,
+    bin: &mut Vec<u8>,
+    seq: &SequenceSpec,
+    ordered_joints: &[SolvedJoint],
+    piv_lookup: &BTreeMap<String, (usize, DVec3, SolvedJoint)>,
+    scale_to_m: f64,
+) -> Result<(Vec<Value>, Vec<Value>)> {
+    let times = sequence_emitted_times(seq);
+    let times_f64: Vec<f64> = times.iter().map(|&t| t as f64).collect();
+    let series = evaluate_sequence_samples(seq, ordered_joints, &times_f64);
 
     let mut channels = Vec::new();
     let mut samplers = Vec::new();

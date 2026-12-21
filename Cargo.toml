@@ -1,6 +1,8 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/bluedraft-mechanics",
+    "crates/bluedraft-rig",
     "crates/bluedraft-environment",
     "crates/bluedraft-spatial",
     "crates/bluedraft-engine",
@@ -20,6 +22,8 @@ readme = "README.md"
 repository = "https://github.com/ffmad/bluedraft"
 
 [workspace.dependencies]
+bluedraft-mechanics = { path = "crates/bluedraft-mechanics", version = "0.10.2" }
+bluedraft-rig = { path = "crates/bluedraft-rig", version = "0.10.2" }
 bluedraft-environment = { path = "crates/bluedraft-environment", version = "0.10.2" }
 bluedraft-spatial = { path = "crates/bluedraft-spatial", version = "0.10.2" }
 bluedraft-engine = { path = "crates/bluedraft-engine", version = "0.10.2" }

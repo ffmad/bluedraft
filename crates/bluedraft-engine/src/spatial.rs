@@ -4,7 +4,7 @@ mod audit;
 mod contacts;
 mod draft;
 mod film;
-pub use bluedraft_spatial::photo;
+pub use bluedraft_spatial::{photo, reference};
 pub mod match_proxies;
 pub mod project_pbr;
 mod rolling;
@@ -15,7 +15,7 @@ use crate::plan::{DecisionDirection, MissingPiecesPlan};
 use anyhow::{ensure, Context, Result};
 pub use audit::{audit, audit_held_out, verify_extra, Audit};
 pub use bluedraft_spatial::{interpret::*, video, Observations, Source, VERSION};
-pub use draft::{emit_layout, emit_with_options, emit_with_surface};
+pub use draft::{emit_layout, emit_with_brain_plan, emit_with_options, emit_with_surface};
 pub use match_proxies::{match_proxies, MatchProxiesReport};
 pub use project_pbr::{project_pbr, ProjectPbrOptions, ProjectPbrReport};
 use std::{
@@ -266,14 +266,40 @@ pub fn load(path: &Path) -> Result<Interpretation> {
 }
 
 pub fn update(path: &Path, change: Option<(&str, &str, Decision)>) -> Result<Interpretation> {
+    match change {
+        Some((revision, claim, decision)) => update_batch(path, revision, &[(claim, decision)]),
+        None => update_replay_only(path),
+    }
+}
+
+fn update_replay_only(path: &Path) -> Result<Interpretation> {
+    let _lock = lock(path.parent().context("missing report directory")?)?;
+    let (obs, decisions, prior) = replay(path)?;
+    let report = generate(&obs, &decisions)?;
+    if report.revision != prior.revision {
+        write(
+            &path.with_file_name("decisions.json"),
+            &serde_json::to_vec_pretty(&decisions)?,
+        )?;
+    }
+    write(path, &serde_json::to_vec_pretty(&report)?)?;
+    Ok(report)
+}
+
+/// Atomically apply one or more claim decisions against a single review revision.
+pub fn update_batch(
+    path: &Path,
+    revision: &str,
+    changes: &[(&str, Decision)],
+) -> Result<Interpretation> {
     let _lock = lock(path.parent().context("missing report directory")?)?;
     let (obs, mut decisions, prior) = replay(path)?;
-    if let Some((revision, claim, decision)) = change {
-        ensure!(
-            prior.revision == revision,
-            "review changed. Reload the current revision before deciding"
-        );
-        if decisions.answers.get(claim) != Some(&decision) {
+    ensure!(
+        prior.revision == revision,
+        "review changed. Reload the current revision before deciding"
+    );
+    for (claim, decision) in changes {
+        if decisions.answers.get(*claim) != Some(decision) {
             ensure!(
                 decisions
                     .automatic
@@ -283,7 +309,7 @@ pub fn update(path: &Path, change: Option<(&str, &str, Decision)>) -> Result<Int
             );
             decisions.automatic = None;
         }
-        decisions.answers.insert(claim.into(), decision);
+        decisions.answers.insert((*claim).into(), decision.clone());
     }
     let report = generate(&obs, &decisions)?;
     if report.revision != prior.revision {

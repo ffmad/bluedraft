@@ -278,15 +278,23 @@ impl LayoutSpec {
         })
     }
 
-    pub(crate) fn expand(&self, spec: &BlueprintSpec, vars: &mut Vars) -> Result<BlueprintSpec> {
+    pub(crate) fn expand(
+        &self,
+        spec: &BlueprintSpec,
+        vars: &mut Vars,
+    ) -> Result<(BlueprintSpec, BTreeMap<String, MaterialClass>)> {
         let a = self.compile(spec, vars)?;
         let mut out = spec.clone();
+        let mut mesh_material_classes: BTreeMap<String, MaterialClass> = BTreeMap::new();
         vars.extend(a.anchors);
         let mut low = [f64::INFINITY; 3];
         let mut high = [f64::NEG_INFINITY; 3];
         let mut seen = BTreeSet::new();
         for s in &a.solids {
             let f = &a.finishes[&s.finish];
+            if self.merge_layers {
+                mesh_material_classes.insert(s.id.clone(), f.class);
+            }
             for i in 0..3 {
                 low[i] = low[i].min(s.center[i] - s.size[i] / 2.);
                 high[i] = high[i].max(s.center[i] + s.size[i] / 2.);
@@ -391,7 +399,7 @@ impl LayoutSpec {
             expand_ids(&mut joint.part_ids)?;
             expand_ids(&mut joint.obstacles)?;
         }
-        Ok(out)
+        Ok((out, mesh_material_classes))
     }
 }
 

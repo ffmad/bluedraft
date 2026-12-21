@@ -5,6 +5,7 @@ pub mod interpret;
 pub mod marks;
 pub mod photo;
 pub mod propose;
+pub mod reference;
 pub mod rolling;
 pub mod series;
 pub mod video;

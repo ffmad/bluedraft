@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use bluedraft_core::animate::{
     export_posed_glb, inject_glb_animations, render_4state_preview_sheet,
 };
-use bluedraft_core::build::{run_build_pipeline, BuildOptions};
+use bluedraft_core::build::BuildOptions;
 use bluedraft_core::dfm::{run_dfm_check, DfmOptions, DfmProcess};
 use bluedraft_core::diff::{run_edge_diff_with_options, EdgeDiffOptions};
 use bluedraft_core::fit_vars::{run_fit_vars, FitRef, FitVarsOptions};
@@ -21,7 +21,9 @@ use bluedraft_core::mesh::OrthoView;
 use bluedraft_core::plan::{analyze_missing_pieces, build_scope_tree, format_scope_tree_text};
 use bluedraft_core::publish::{publish_asset, PublishOptions, PublishTarget};
 use bluedraft_core::schema::{
-    schema_reference_json, schema_reference_text, BlueprintSpec, DetailLevel, Units,
+    blueprint_template, list_blueprint_templates, parse_blueprint_toml, schema_reference_compact,
+    schema_reference_filtered, schema_reference_json, schema_reference_text, BlueprintSpec,
+    DetailLevel, Units,
 };
 use bluedraft_core::solve::{run_query, solve_blueprint, try_var_overrides, QueryRequest};
 use bluedraft_core::standards::all_standards;
@@ -36,9 +38,19 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 mod apply_look;
+mod check;
+mod creation;
 mod environment;
+mod init;
 mod kit;
+mod lint;
+mod mate_report;
 mod optimize;
+mod probe_io;
+mod character_motion;
+mod motion;
+mod studio_io;
+mod refs;
 mod sample;
 
 #[derive(Parser)]
@@ -101,7 +113,7 @@ enum SpatialCommand {
         /// Optional inverse depth of the +X view, in its own image coordinates.
         #[arg(long, requires = "side")]
         side_depth: Option<PathBuf>,
-        /// Optional BDV1 shape hypothesis. Never used with a real side view.
+        /// Optional BDV1 field or BDP1 section hypothesis. Never used with a real side view.
         #[arg(long, requires = "image", conflicts_with = "side")]
         shape_prior: Option<PathBuf>,
         #[arg(long)]
@@ -161,6 +173,9 @@ enum SpatialCommand {
         /// Emit opt-in parametric hinged doors (`[[joints]] kind="hinge"`) on verified floor-resting openings
         #[arg(long, default_value_t = false)]
         openable_doors: bool,
+        /// Optional Brain pre-geometry Component-Relationship Plan JSON (verified against spatial/observations.json digest)
+        #[arg(long)]
+        brain_plan: Option<PathBuf>,
         #[arg(long)]
         out: PathBuf,
     },
@@ -184,15 +199,18 @@ enum SpatialCommand {
         #[arg(long)]
         held_out: Option<PathBuf>,
     },
-    /// Record a single local decision against a specific review revision
+    /// Record one or more local decisions atomically against a specific review revision
     Decide {
         report: PathBuf,
         #[arg(long)]
         revision: String,
         #[arg(long)]
-        claim: String,
+        claim: Option<String>,
         #[arg(long)]
-        choice: String,
+        choice: Option<String>,
+        /// Repeatable or comma-separated batch claims (`--set scale=relative_only --set condition=as_seen`)
+        #[arg(long = "set", value_delimiter = ',')]
+        sets: Vec<String>,
         #[arg(long)]
         width_mm: Option<f64>,
     },
@@ -259,6 +277,25 @@ enum SpatialCommand {
         #[arg(long)]
         marks_file: Option<PathBuf>,
     },
+    /// Decode frame 0 (+ optional seed outline & checkpoint views) for Brain-First video perception
+    VideoFirstFrame {
+        input: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+        /// Optional first-frame subject point as normalized x,y
+        #[arg(long, value_name = "X,Y")]
+        object_seed: Option<String>,
+        /// Optional output path for the binary seed outline PNG
+        #[arg(long)]
+        outline: Option<PathBuf>,
+        /// Emit up to 3 evenly spaced checkpoint PNGs beside --out
+        #[arg(long, default_value_t = false)]
+        checkpoints: bool,
+        #[arg(long, default_value_t = 12.0)]
+        fps: f64,
+        #[arg(long, default_value_t = 480)]
+        max_dim: u32,
+    },
     /// Offline native-Rust video SfM: recover 3D camera poses, sparse+semi-dense points, surfaces and video.json
     ReconstructVideo {
         input: PathBuf,
@@ -270,6 +307,15 @@ enum SpatialCommand {
         /// Optional first-frame subject point as normalized x,y, e.g. 0.4,0.55.
         #[arg(long, requires = "object", value_name = "X,Y")]
         object_seed: Option<String>,
+        /// Optional Brain-refined frame-0 binary foreground mask PNG (`0`/`255`).
+        #[arg(long, requires = "object")]
+        object_mask: Option<PathBuf>,
+        /// Compute and emit `object.subject_check` physical rigidity/parallax diagnostics.
+        #[arg(long, requires = "object", default_value_t = false)]
+        check_subject: bool,
+        /// Run interactive `BDVIEW1` binary outline refinement pipe on later views.
+        #[arg(long, requires = "object", default_value_t = false)]
+        check_outlines: bool,
         /// Presentation-time frame sampling rate in Hz (default 12.0)
         #[arg(long, default_value_t = 12.0)]
         fps: f64,
@@ -334,7 +380,54 @@ enum ProjectCommand {
 }
 
 #[derive(Subcommand)]
+enum RefsCommand {
+    /// Split a multi-view concept/turnaround sheet (2x2 quad, 1x3 ortho strip, or RxC grid) into tight padded square crops with cross-view ratio & multi-element analysis.
+    Split {
+        /// Input multi-panel concept/turnaround image (.png/.jpg/.webp)
+        sheet: PathBuf,
+        /// Output directory (e.g. refs/)
+        #[arg(long)]
+        out: PathBuf,
+        /// Comma-separated view names in row-major order (default: auto -> 'hero,front,side,back' on near-square 2x2 sheets or 'front,side,back' on wide strips)
+        #[arg(long)]
+        views: Option<String>,
+        /// Panel grid layout: auto | 2x2 | 1x3 | 2x3 | <R>x<C>
+        #[arg(long, default_value = "auto")]
+        grid: String,
+        /// Foreground-vs-background RGB channel distance threshold
+        #[arg(long, default_value_t = 18.0)]
+        bg_tol: f32,
+        /// Margin fraction on each side of the square output canvas (0.0..0.45)
+        #[arg(long, default_value_t = 0.10)]
+        pad: f32,
+        /// Keep edge caption/label text bands instead of stripping outer-margin text
+        #[arg(long, default_value_t = false)]
+        no_strip_captions: bool,
+        /// Comma-separated panel names (or '*') from which to crop disconnected sub-elements into <out>/elements/<panel>_elem<N>.jpg
+        #[arg(long)]
+        extract_elements: Option<String>,
+        /// Optional real-world width anchor (blueprint units, e.g. mm) for estimating sub-element & W/H/D dimensions
+        #[arg(long)]
+        width: Option<f64>,
+        /// Optional real-world height anchor (blueprint units, e.g. mm)
+        #[arg(long)]
+        height: Option<f64>,
+        /// Auto-swap likely-swapped hero <-> front quadrants based on silhouette symmetry/axis-alignment
+        #[arg(long, default_value_t = false)]
+        auto_order: bool,
+        /// Print structured JSON report to stdout
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum Commands {
+    /// Split and prepare orthographic reference sheets for trace and silhouette diff.
+    Refs {
+        #[command(subcommand)]
+        action: RefsCommand,
+    },
     /// Build, inspect or export a procedural outdoor scene from an environment recipe.
     Environment(environment::Options),
     /// Inspect placements and automatic corrections in a blueprint [layout].
@@ -364,6 +457,143 @@ enum Commands {
     Schema {
         #[arg(long)]
         json: bool,
+        /// Emit the ultra-dense 1-page authoring cheat sheet (TOML + [build] + bake_config + review/production + kit + check).
+        #[arg(long)]
+        compact: bool,
+        /// List available top-level schema sections & template IDs (minimal token index).
+        #[arg(long)]
+        list: bool,
+        /// Comma-separated dot-paths to project (e.g. `enums.joint_kind,constraint_fields.grounded`).
+        #[arg(long, value_delimiter = ',')]
+        fields: Vec<String>,
+        /// Case-insensitive substring search across schema fields, enums, flags, and templates.
+        #[arg(long)]
+        search: Option<String>,
+    },
+    /// Emit a solver-verified starter `.bp.toml` blueprint template (`enclosure`, `hinged_case`, `instrument`, `furniture`, `architecture`).
+    Template {
+        /// Template archetype ID (omit or pass `--list` to list all archetypes).
+        archetype: Option<String>,
+        /// List available template archetypes and their included features.
+        #[arg(long)]
+        list: bool,
+        /// Strip explanatory comments for ultra-compact token-minimal starter TOML.
+        #[arg(long)]
+        minimal: bool,
+        /// Emit JSON output (useful with `--list` or agent wrappers).
+        #[arg(long)]
+        json: bool,
+        /// Optional path to write the starter `.bp.toml` file directly.
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Bootstrap a new BlueDraft project workspace (dirs, bluedraft.meta.json, kit.sculta, Stage 1 live telemetry, and optional auto-traced starter files from refs/).
+    Init {
+        dir: PathBuf,
+        /// Project display title (defaults to folder name).
+        #[arg(long)]
+        name: Option<String>,
+        /// Asset category (product | vehicle | building | prop | furniture | plant).
+        #[arg(long, default_value = "product")]
+        category: String,
+        /// Companion taxonomy path (e.g. products/audio or vehicles/chassis).
+        #[arg(long)]
+        taxonomy: Option<String>,
+        /// Companion workspace folder (defaults to parent folder name or "live").
+        #[arg(long)]
+        workspace: Option<String>,
+        /// Units (mm | cm | m).
+        #[arg(long, default_value = "mm")]
+        units: String,
+        /// Known outer width anchor for auto-tracing refs/ or --from-sheet.
+        #[arg(long)]
+        width: Option<f64>,
+        /// Known outer height anchor for --from-sheet.
+        #[arg(long)]
+        height: Option<f64>,
+        /// Starter blueprint filename.
+        #[arg(long, default_value = "root.bp.toml")]
+        spec: String,
+        /// Scaffold starter .bp.toml, bake_config.json, review.json & production.json (also auto-enabled when refs/ has images).
+        #[arg(long)]
+        from_refs: bool,
+        /// Ingest a single multi-panel concept sheet (2x2 quad or 2x3/1x3 turnaround): splits into refs/, writes sheet_manifest.json, detects mirror pairs, and scaffolds starter blueprint.
+        #[arg(long)]
+        from_sheet: Option<PathBuf>,
+        /// Panel grid layout for --from-sheet (auto | 2x2 | 1x3 | 2x3 | RxC).
+        #[arg(long, default_value = "auto")]
+        grid: String,
+        /// Comma-separated view names for --from-sheet (default: auto).
+        #[arg(long)]
+        views: Option<String>,
+        /// Panel name(s) or '*' to extract sub-elements from when using --from-sheet.
+        #[arg(long)]
+        extract_elements: Option<String>,
+        /// Auto-swap likely-swapped hero <-> front panels when using --from-sheet.
+        #[arg(long, default_value_t = false)]
+        auto_order: bool,
+        /// Overwrite existing files.
+        #[arg(long)]
+        force: bool,
+        /// Skip Stage 1 Companion live_stage.json heartbeat.
+        #[arg(long)]
+        no_stage: bool,
+        /// Output JSON summary.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Single-call build + verify-geo/dfm/mech/tex + parallel auto-discovered ortho diffs + optional composite contact sheet.
+    #[command(visible_alias = "check-all")]
+    Check {
+        spec: PathBuf,
+        /// Skip PBR baking (fast raw-geometry + silhouette-diff + clay 4-view loop).
+        #[arg(long)]
+        skip_bake: bool,
+        /// Skip DFM check.
+        #[arg(long)]
+        skip_dfm: bool,
+        /// Force rebuild of all stages ignoring cache.
+        #[arg(long)]
+        force: bool,
+        /// Fail with non-zero exit if any P0, P1, or silhouette diff fails.
+        #[arg(long)]
+        strict: bool,
+        /// Also fail on DFM P1 warnings.
+        #[arg(long)]
+        strict_dfm: bool,
+        /// Number of swept kinematic steps per joint for verify-geo.
+        #[arg(long, default_value_t = 36)]
+        sweep_steps: usize,
+        /// Minimum silhouette IoU for auto-discovered ortho diffs.
+        #[arg(long, default_value_t = 0.85)]
+        iou_min: f64,
+        /// Optional path for one composite diagnostic PNG (Jolteon 4-view + all Red/Blue silhouette diffs).
+        #[arg(long)]
+        sheet: Option<PathBuf>,
+        /// Skip auto-discovered refs/ ortho silhouette diffs.
+        #[arg(long)]
+        no_diffs: bool,
+        /// Skip Jolteon 4-view render panel in --sheet.
+        #[arg(long)]
+        no_render: bool,
+        /// Skip automatic Companion live_stage.json heartbeats/checkpoints.
+        #[arg(long)]
+        no_stage: bool,
+        /// Auto-sync literal numeric proxy `size = [x, y, z]` fields in .bp.toml on blueprint_drift P1s and re-verify in the same call.
+        #[arg(long)]
+        sync_proxies: bool,
+        /// Chain `bluedraft-companion produce --incremental` automatically after a green check.
+        #[arg(long)]
+        produce: bool,
+        /// Optional production.json plan path when `--produce` is set (auto-detects production.json if present).
+        #[arg(long)]
+        plan: Option<PathBuf>,
+        /// Raster resolution for ortho silhouette diffs.
+        #[arg(long, default_value_t = 512)]
+        diff_size: u32,
+        /// Print full JSON report to stdout.
+        #[arg(long)]
+        json: bool,
     },
     /// List built-in real-world standard parts & scale anchors (USB-C, LiPo, fasteners, ergonomics, game hardware)
     Standards {
@@ -371,6 +601,41 @@ enum Commands {
         category: Option<String>,
         #[arg(long)]
         json: bool,
+    },
+    /// Inspect a binary FBX or convert to a new GLB. Prints a JSON loss report.
+    /// Omit the input path to read raw bytes on stdin.
+    ImportFbx {
+        input: Option<PathBuf>,
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Solve the sketches in one blueprint. Use --out for an audited STEP file.
+    Sketch {
+        input: Option<PathBuf>,
+        #[arg(long)]
+        id: Option<String>,
+        #[arg(long)]
+        out: Option<PathBuf>,
+        #[arg(long)]
+        with_step: bool,
+    },
+    /// Read one motion JSON request on stdin. Use {"op":"capabilities"} to list operations.
+    /// Use export_human_glb with a performance containing body and beats to create a new rigged actor.
+    /// With no --out it only checks the result and reports the GLB digest.
+    Motion {
+        #[arg(long)]
+        model: Option<PathBuf>,
+        /// Write the checked model or character to a new file. Existing files are preserved.
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Compare two registered static GLBs or triangulated OBJs. Output JSON to stdout.
+    SourceProbe {
+        reference: PathBuf,
+        candidate: PathBuf,
+        /// JSON with explicit views and scale_mode. Metric OBJ also needs input_units.
+        #[arg(long)]
+        options: PathBuf,
     },
     /// Trace a 2D concept/ortho image or 3D reference mesh (.glb/.obj/.pie) into measured blueprint dimensions + smooth 2D silhouette contour
     Trace {
@@ -442,7 +707,7 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         dry_run: bool,
     },
-    /// Solve a *.bp.toml blueprint (or full Russian-doll tree with --recursive), check constraints & emit Sculta/JSON/SVG/ECAD
+    /// Solve a *.bp.toml blueprint (or full Russian-doll tree with --recursive), check constraints and predict static mates. Use verify-geo for measured fit
     Solve {
         spec: PathBuf,
         #[arg(long)]
@@ -623,9 +888,19 @@ enum Commands {
         #[arg(long)]
         sheet: Option<PathBuf>,
     },
+    /// Geometric overlap candidates, JSON views from stdin. Does not infer identity.
+    ReferenceLinks,
+    /// Inspect scalar locks or preview exact source changes, without writing files
+    ReferenceControls {
+        spec: PathBuf,
+        #[arg(long)] expected_source: Option<String>,
+        /// JSON object of scalar replacements in authored units
+        #[arg(long)] values: Option<String>,
+    },
     /// Zero-LLM closed-loop parametric variable auto-fitter against 1+ reference views (`--ref front=ref.png`) and/or physical tip-over balance (`--balance`)
     FitVars {
         spec: PathBuf,
+        #[arg(long)] expected_source: Option<String>,
         /// Repeatable view=path references (e.g. `--ref front=front.png --ref side=side.png`; optional when `--balance` is enabled)
         #[arg(long = "ref")]
         refs: Vec<String>,
@@ -674,7 +949,7 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         strict: bool,
     },
-    /// Strict geometry, CC=1 connectivity, Z-fighting, swept-kinematics, craftsmanship, and drift verification on .glb
+    /// Strict geometry, connectivity, Z-fighting, motion, craftsmanship, drift and typed mate checks on a GLB
     VerifyGeo {
         spec: PathBuf,
         glb: PathBuf,
@@ -759,6 +1034,9 @@ enum Commands {
         dfm_heatmap: bool,
         #[arg(long, default_value_t = 36)]
         sweep_steps: usize,
+        /// Auto-sync literal numeric sub-part size=[x,y,z] bounds in .bp.toml from compiled geometry before verify-geo
+        #[arg(long, default_value_t = false)]
+        sync_bounds: bool,
         /// Enforce strict P0+P1 gates on solve, verify-geo and verify-tex
         #[arg(long, default_value_t = false)]
         strict: bool,
@@ -799,8 +1077,19 @@ enum Commands {
         #[arg(long)]
         bake: bool,
     },
-    /// Sample a rigid animation clip as static GLB frames for Jolteon or another renderer.
+    /// Sample a rigid, skinned, or morph-target animation clip as static GLB frames.
     Sample(sample::Args),
+    /// Emit a versioned `bluedraft.scene_sample.v1` evaluated scene contract across rational frames.
+    SceneSample(sample::SceneSampleArgs),
+    /// Compare two `bluedraft.scene_sample.v1` contracts (cross-host WebGPU vs Metal 3 / Rust parity).
+    SceneCompare(sample::SceneCompareArgs),
+    /// Multi-frame 3D clipping, oriented containment, UV quality, and topology-bound baseline regression lint.
+    Lint(lint::Args),
+    /// Derive editable movement groups and support relationships from a solved blueprint.
+    Mechanics {
+        /// Path to blueprint.json. The project itself is never modified.
+        blueprint: PathBuf,
+    },
     /// Generate posed GLBs (closed/open/cutaway/exploded), Jolteon 4-state sheet, and interactive HTML viewer
     Preview {
         spec: PathBuf,
@@ -866,13 +1155,83 @@ fn load_spec(path: &Path) -> Result<BlueprintSpec> {
     if path.extension().and_then(|s| s.to_str()) == Some("json") {
         Ok(serde_json::from_str(&raw)?)
     } else {
-        Ok(toml::from_str(&raw)?)
+        parse_blueprint_toml(&raw).with_context(|| format!("parsing blueprint spec {:?}", path))
     }
 }
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.cmd {
+        Commands::Refs { action } => match action {
+            RefsCommand::Split {
+                sheet,
+                out,
+                views,
+                grid,
+                bg_tol,
+                pad,
+                no_strip_captions,
+                extract_elements,
+                width,
+                height,
+                auto_order,
+                json,
+            } => {
+                let rep = refs::split_turnaround_sheet_with_options(&refs::SplitOptions {
+                    sheet,
+                    out_dir: out,
+                    views,
+                    grid,
+                    bg_tol,
+                    pad,
+                    strip_captions: !no_strip_captions,
+                    extract_elements,
+                    width_anchor: width,
+                    height_anchor: height,
+                    auto_order,
+                    write_manifest: true,
+                })?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&rep)?);
+                } else {
+                    println!(
+                        "Split {} ({}x{}, grid={}x{}, mode={}) into {} view(s):",
+                        rep.sheet.display(),
+                        rep.source_size[0],
+                        rep.source_size[1],
+                        rep.grid[0],
+                        rep.grid[1],
+                        rep.split_mode,
+                        rep.views.len()
+                    );
+                    for v in &rep.views {
+                        println!(
+                            "  - {} [r{},c{}] -> {} ({}x{}, bbox={:?}, elements={})",
+                            v.name,
+                            v.row,
+                            v.col,
+                            v.path.display(),
+                            v.out_size[0],
+                            v.out_size[1],
+                            v.fg_bbox,
+                            v.element_count
+                        );
+                    }
+                    if let Some(dw) = rep.ortho_metrics.inferred_d_over_w {
+                        println!(
+                            "  Ortho ratios: W/H={:?}, D/H={:?}, D/W={:.3}, height_drift_side={:?}%",
+                            rep.ortho_metrics.front_w_over_h,
+                            rep.ortho_metrics.side_d_over_h,
+                            dw,
+                            rep.ortho_metrics.front_side_height_drift_pct
+                        );
+                    }
+                    for w in &rep.warnings {
+                        println!("  [warn] {w}");
+                    }
+                }
+            }
+        },
         Commands::Environment(o) => environment::run(o)?,
         Commands::Kit { out, segments } => kit::write(&out, segments)?,
         Commands::Layout { spec, sculta, bake } => {
@@ -923,14 +1282,230 @@ fn main() -> Result<()> {
             };
             println!("{}", serde_json::to_string_pretty(&result)?);
         }
-        Commands::Schema { json } => {
-            if json {
+        Commands::Schema {
+            json,
+            compact,
+            list,
+            fields,
+            search,
+        } => {
+            if list || !fields.is_empty() || search.is_some() {
+                let filtered = schema_reference_filtered(&fields, search.as_deref(), list);
+                println!("{}", serde_json::to_string_pretty(&filtered)?);
+            } else if json {
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&schema_reference_json())?
                 );
+            } else if compact {
+                print!("{}", schema_reference_compact());
             } else {
                 print!("{}", schema_reference_text());
+            }
+        }
+        Commands::Template {
+            archetype,
+            list,
+            minimal,
+            json,
+            out,
+        } => {
+            if list || archetype.is_none() {
+                let templates = list_blueprint_templates();
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&templates)?);
+                } else {
+                    for t in templates {
+                        println!(
+                            "{:<14} ({}, {}) — {} [{}]",
+                            t.id,
+                            t.category,
+                            t.units,
+                            t.description,
+                            t.features.join(", ")
+                        );
+                    }
+                }
+            } else {
+                let id = archetype.as_deref().unwrap_or("");
+                let content = blueprint_template(id, minimal)?;
+                if let Some(ref p) = out {
+                    if let Some(parent) = p.parent().filter(|d| !d.as_os_str().is_empty()) {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                    std::fs::write(p, &content)?;
+                }
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "archetype": id,
+                            "minimal": minimal,
+                            "out": out.as_ref().map(|p| p.display().to_string()),
+                            "toml": content,
+                        }))?
+                    );
+                } else {
+                    print!("{content}");
+                }
+            }
+        }
+        Commands::Init {
+            dir,
+            name,
+            category,
+            taxonomy,
+            workspace,
+            units,
+            width,
+            height,
+            spec,
+            from_refs,
+            from_sheet,
+            grid,
+            views,
+            extract_elements,
+            auto_order,
+            force,
+            no_stage,
+            json,
+        } => {
+            let u = parse_units(&units)?;
+            let report = init::run_init(&init::InitOptions {
+                dir,
+                name,
+                category,
+                taxonomy,
+                workspace,
+                units: u,
+                width,
+                height,
+                spec_name: spec,
+                from_refs,
+                from_sheet,
+                grid,
+                views,
+                extract_elements,
+                auto_order,
+                force,
+                no_stage,
+            })?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "BlueDraft Init PASS ({}) -> {} | created={} skipped={} stage={}",
+                    report.name,
+                    report.dir,
+                    report.created.len(),
+                    report.skipped.len(),
+                    report.live_stage_emitted
+                );
+                if let Some(ref tr) = report.traced {
+                    println!(
+                        "  Traced: {:.1}x{:.1}x{:.1} ({} refs)",
+                        tr.width,
+                        tr.height,
+                        tr.depth,
+                        tr.refs_found.len()
+                    );
+                }
+            }
+        }
+        Commands::Check {
+            spec,
+            skip_bake,
+            skip_dfm,
+            force,
+            strict,
+            strict_dfm,
+            sweep_steps,
+            iou_min,
+            sheet,
+            no_diffs,
+            no_render,
+            no_stage,
+            sync_proxies,
+            produce,
+            plan,
+            diff_size,
+            json,
+        } => {
+            let report = check::run_check(
+                &spec,
+                &check::CheckOptions {
+                    skip_bake,
+                    skip_dfm,
+                    force,
+                    strict,
+                    strict_dfm,
+                    sweep_steps,
+                    iou_min,
+                    sheet,
+                    no_diffs,
+                    no_render,
+                    no_stage,
+                    sync_proxies,
+                    produce,
+                    plan,
+                    diff_size,
+                },
+            )?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "BlueDraft Check [{}] — {} ({} ms)",
+                    report.spec,
+                    if report.passed { "PASS" } else { "FAIL" },
+                    report.elapsed_ms
+                );
+                if let Some(ref m) = report.model {
+                    println!("  model : {m}");
+                }
+                if let Some(ref g) = report.geo {
+                    println!(
+                        "  geo   : {} (watertight {}, {} tris, zfight={:.3}, P0={}, P1={})",
+                        if g.passed { "PASS" } else { "FAIL" },
+                        g.watertight,
+                        g.total_tris,
+                        g.zfight_area,
+                        g.p0,
+                        g.p1
+                    );
+                }
+                if let Some(ref t) = report.tex {
+                    println!(
+                        "  tex   : {} (VRAM={:.1}MB, ratio={:.2}x, P0={}, P1={})",
+                        if t.passed { "PASS" } else { "FAIL" },
+                        t.vram_mb,
+                        t.td_ratio.unwrap_or(1.0),
+                        t.p0,
+                        t.p1
+                    );
+                }
+                for d in &report.diffs {
+                    println!(
+                        "  diff  : {:<5} {} IoU={:.4} F1={:.3} chamfer={:.2}px",
+                        d.view,
+                        if d.passed { "PASS" } else { "FAIL" },
+                        d.iou,
+                        d.edge_f1_4px,
+                        d.chamfer_px
+                    );
+                }
+                if let Some(ref s) = report.sheet {
+                    println!("  sheet : {s}");
+                }
+                if !report.next_fixes.is_empty() {
+                    println!("  next_fixes:");
+                    for f in &report.next_fixes {
+                        println!("    - {f}");
+                    }
+                }
+            }
+            if strict && !report.passed {
+                std::process::exit(3);
             }
         }
         Commands::Standards { category, json } => {
@@ -948,6 +1523,14 @@ fn main() -> Result<()> {
                     );
                 }
             }
+        }
+        Commands::ImportFbx { input, out } => studio_io::intake(input, out)?,
+        Commands::Sketch { input, id, out, with_step } => studio_io::sketch(input,id,out,with_step)?,
+        Commands::Motion { model, out } => motion::run(model, out)?,
+        Commands::SourceProbe {reference, candidate, options} => {
+            let options = serde_json::from_slice(&probe_io::read_file(&options, 128 * 1024)?)?;
+            let result = probe_io::run(&reference, &candidate, options)?;
+            println!("{}", serde_json::to_string(&result)?);
         }
         Commands::Trace {
             input,
@@ -1148,21 +1731,56 @@ fn main() -> Result<()> {
                     out,
                     surface_source,
                     openable_doors,
+                    brain_plan,
                 } => {
                     println!(
                         "{}",
-                        serde_json::to_string_pretty(&bluedraft_core::spatial::emit_with_options(
+                        serde_json::to_string_pretty(&bluedraft_core::spatial::emit_with_brain_plan(
                             &report,
                             &out,
                             surface_source.as_deref(),
                             openable_doors,
+                            brain_plan.as_deref(),
                         )?)?
                     );
+                    return Ok(());
+                }
+                SpatialCommand::VideoFirstFrame {
+                    input,
+                    out,
+                    object_seed,
+                    outline,
+                    checkpoints,
+                    fps,
+                    max_dim,
+                } => {
+                    let seed = object_seed
+                        .map(|s| -> anyhow::Result<[f32; 2]> {
+                            let (x, y) = s.split_once(',').ok_or_else(|| {
+                                anyhow::anyhow!("expected normalized x,y for --object-seed")
+                            })?;
+                            Ok([x.trim().parse()?, y.trim().parse()?])
+                        })
+                        .transpose()?;
+                    let rep = bluedraft_core::spatial::video::video_first_frame(
+                        &input,
+                        &out,
+                        seed,
+                        outline.as_deref(),
+                        checkpoints,
+                        fps,
+                        max_dim,
+                        bluedraft_core::project::sha256_hex,
+                    )?;
+                    println!("{}", serde_json::to_string_pretty(&rep)?);
                     return Ok(());
                 }
                 SpatialCommand::ReconstructVideo {
                     object,
                     object_seed,
+                    object_mask,
+                    check_subject,
+                    check_outlines,
                     input,
                     out,
                     fps,
@@ -1190,12 +1808,25 @@ fn main() -> Result<()> {
                                 Ok([x.trim().parse()?, y.trim().parse()?])
                             })
                             .transpose()?;
-                        let report = bluedraft_core::spatial::video::reconstruct_object_video(
+                        let initial_mask = object_mask
+                            .as_ref()
+                            .map(|p| -> anyhow::Result<image::GrayImage> {
+                                Ok(image::open(p)
+                                    .with_context(|| format!("opening --object-mask {}", p.display()))?
+                                    .into_luma8())
+                            })
+                            .transpose()?;
+                        let report = bluedraft_core::spatial::video::reconstruct_object_video_with_options(
                             &input,
                             &out,
                             &opts,
-                            seed,
-                            fov_deg.is_none(),
+                            bluedraft_core::spatial::video::ObjectVideoOptions {
+                                seed,
+                                initial_mask,
+                                estimate_focal: fov_deg.is_none(),
+                                check_subject,
+                                check_outlines,
+                            },
                             bluedraft_core::project::sha256_hex,
                         )?;
                         println!("{}", serde_json::to_string_pretty(&report)?);
@@ -1239,7 +1870,7 @@ fn main() -> Result<()> {
                     glb,
                     held_out,
                 } => {
-                    let spec = toml::from_str(&std::fs::read_to_string(&spec)?)?;
+                    let spec = parse_blueprint_toml(&std::fs::read_to_string(&spec)?)?;
                     let mut audit = bluedraft_core::spatial::audit(&report, &spec, &glb)?;
                     if let Some(view) = held_out {
                         let extra =
@@ -1285,13 +1916,33 @@ fn main() -> Result<()> {
                     revision,
                     claim,
                     choice,
+                    sets,
                     width_mm,
                 } => {
-                    let choice = serde_json::from_value(serde_json::Value::String(choice))?;
-                    update(
-                        &report,
-                        Some((&revision, &claim, Decision { choice, width_mm })),
-                    )?
+                    let mut pairs: Vec<(String, Decision)> = Vec::new();
+                    if let (Some(cl), Some(ch)) = (claim, choice) {
+                        let parsed = serde_json::from_value(serde_json::Value::String(ch))?;
+                        pairs.push((cl, Decision { choice: parsed, width_mm }));
+                    }
+                    for entry in sets {
+                        let (cl, ch) = entry
+                            .split_once('=')
+                            .with_context(|| format!("expected --set CLAIM=CHOICE, got {entry:?}"))?;
+                        let cl = cl.trim();
+                        let ch = ch.trim();
+                        let parsed = serde_json::from_value(serde_json::Value::String(ch.to_string()))?;
+                        let w = if cl == "scale" { width_mm } else { None };
+                        pairs.push((cl.to_string(), Decision { choice: parsed, width_mm: w }));
+                    }
+                    anyhow::ensure!(
+                        !pairs.is_empty(),
+                        "pass either --claim <CLAIM> --choice <CHOICE> or one/more --set CLAIM=CHOICE"
+                    );
+                    let refs: Vec<(&str, Decision)> = pairs
+                        .iter()
+                        .map(|(k, v)| (k.as_str(), v.clone()))
+                        .collect();
+                    bluedraft_core::spatial::update_batch(&report, &revision, &refs)?
                 }
             };
             println!("{}", serde_json::to_string_pretty(&result)?);
@@ -1382,6 +2033,7 @@ fn main() -> Result<()> {
                 let rec = solve_recursive_at_depth(&spec, max_depth)?;
                 let mut tree = solve_blueprint_tree_at_depth(&spec, max_depth)?;
                 tree.passed &= rec.all_passed;
+                let (summary, passed) = mate_report::recursive(&rec, &tree)?;
                 if let Some(os) = out_sculta {
                     let root_solved = solve_blueprint(&load_spec(&spec)?)?;
                     if let Some(p) = os.parent() {
@@ -1413,7 +2065,11 @@ fn main() -> Result<()> {
                     // Companion Explode/Parts never break, attaching recursive_summary alongside it!
                     let mut val = serde_json::to_value(&tree)?;
                     if let Some(obj) = val.as_object_mut() {
-                        obj.insert("recursive_summary".to_string(), serde_json::to_value(&rec)?);
+                        let mut nested = serde_json::to_value(&rec)?;
+                        if !tree.mates.is_empty() {
+                            nested["all_passed"] = serde_json::Value::Bool(passed);
+                        }
+                        obj.insert("recursive_summary".to_string(), nested);
                     }
                     if let Some(p) = oj.parent() {
                         if !p.as_os_str().is_empty() {
@@ -1428,10 +2084,10 @@ fn main() -> Result<()> {
                             std::fs::create_dir_all(p)?;
                         }
                     }
-                    std::fs::write(&or, serde_json::to_string_pretty(&rec)?)?;
+                    std::fs::write(&or, &summary)?;
                 }
-                println!("{}", serde_json::to_string_pretty(&rec)?);
-                if strict && !rec.all_passed {
+                println!("{summary}");
+                if strict && !passed {
                     std::process::exit(3);
                 }
             } else {
@@ -1587,6 +2243,7 @@ fn main() -> Result<()> {
             overrides,
             commit,
         } => {
+            let source = std::fs::read_to_string(&spec)?;
             let bp = load_spec(&spec)?;
             let mut map = BTreeMap::new();
             for kv in overrides {
@@ -1595,9 +2252,9 @@ fn main() -> Result<()> {
                     .ok_or_else(|| anyhow::anyhow!("override {kv:?} must be key=value"))?;
                 map.insert(k.trim().to_string(), v.trim().parse::<f64>()?);
             }
-            let (report, patched) = try_var_overrides(&bp, &map)?;
+            let (report, _) = try_var_overrides(&bp, &map)?;
             if commit {
-                std::fs::write(&spec, toml::to_string_pretty(&patched)?)?;
+                bluedraft_core::reference_controls::commit(&spec,&source,&map)?;
             }
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
@@ -1815,8 +2472,17 @@ fn main() -> Result<()> {
             let solution = solve_lighting_multiview_with_locks(&opts, &locks)?;
             println!("{}", serde_json::to_string_pretty(&solution)?);
         }
+        Commands::ReferenceLinks => {
+            use std::io::Read;
+            let input:serde_json::Value=serde_json::from_reader(std::io::stdin().lock().take(262144))?;
+            println!("{}",bluedraft_core::reference_controls::links(&input)?);
+        }
+        Commands::ReferenceControls {spec,expected_source,values}=>{
+            let values=serde_json::from_str(values.as_deref().unwrap_or("{}"))?;
+            println!("{}",bluedraft_core::reference_controls::plan(&spec,expected_source.as_deref(),&values)?);
+        }
         Commands::FitVars {
-            spec,
+            spec,expected_source,
             refs,
             vars,
             budget,
@@ -1850,6 +2516,7 @@ fn main() -> Result<()> {
                 .unwrap_or_default();
             let dfm_process = dfm.as_deref().map(DfmProcess::parse).transpose()?;
             let opts = FitVarsOptions {
+                expected_source,
                 refs: parsed_refs,
                 vars: var_list,
                 budget_secs: budget,
@@ -1899,8 +2566,15 @@ fn main() -> Result<()> {
             let solved = solve_blueprint_tree(&spec)?;
             let p_refs: Vec<&Path> = partners.iter().map(|p| p.as_path()).collect();
             let report = verify_geometry(&glb, &solved, &p_refs, touch_tol, sweep_steps)?;
-            println!("{}", serde_json::to_string_pretty(&report)?);
-            if strict && !report.passed {
+            let passed = if solved.mates.is_empty() {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+                report.passed
+            } else {
+                let out = mate_report::geometry(&solved, &report)?;
+                println!("{}", serde_json::to_string_pretty(&out)?);
+                out["passed"] == true
+            };
+            if strict && !passed {
                 std::process::exit(3);
             }
         }
@@ -1966,6 +2640,7 @@ fn main() -> Result<()> {
             no_proxies,
             dfm_heatmap,
             sweep_steps,
+            sync_bounds,
             strict,
             strict_dfm,
             json,
@@ -1986,6 +2661,7 @@ fn main() -> Result<()> {
                 dfm_heatmap,
                 max_depth,
                 emit_proxies: !no_proxies,
+                sync_bounds,
             };
             if preflight {
                 let report = bluedraft_core::build::preflight(&spec, &opts);
@@ -2007,7 +2683,84 @@ fn main() -> Result<()> {
                 }
                 return Ok(());
             }
-            let report = run_build_pipeline(&spec, &opts)?;
+            let work_dir = std::fs::canonicalize(&spec)
+                .unwrap_or_else(|_| spec.clone())
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| PathBuf::from("."));
+            let live_stage = !dry_run && check::should_emit_live_stage_dir(&work_dir, false);
+            let run_id = if live_stage {
+                check::existing_run_id(&work_dir)
+            } else {
+                None
+            };
+            if live_stage {
+                let (st, ph, msg) = (2, "blueprint", "Solving assembly constraints");
+                check::emit_live_stage(&work_dir, st, ph, "running", msg, run_id.as_deref(), None, None, None);
+            }
+            let run_id = run_id.or_else(|| live_stage.then(|| check::existing_run_id(&work_dir)).flatten());
+            let report = match creation::build(&spec, &opts, &work_dir, run_id.as_deref()) {
+                Ok(rep) => {
+                    if live_stage {
+                        let cp = rep.final_glb.as_ref().map(|rel| work_dir.join(rel));
+                        let (st, ph, role, msg) = if skip_bake {
+                            (
+                                3,
+                                "geometry",
+                                "geometry",
+                                format!("bluedraft build PASS ({} ms)", rep.total_duration_ms),
+                            )
+                        } else {
+                            (
+                                5,
+                                "verify",
+                                "verify",
+                                format!("bluedraft build PASS ({} ms)", rep.total_duration_ms),
+                            )
+                        };
+                        check::emit_live_stage(
+                            &work_dir,
+                            st,
+                            ph,
+                            "done",
+                            &msg,
+                            run_id.as_deref(),
+                            Some(rep.blueprint_name.as_str()),
+                            cp.as_deref(),
+                            Some(role),
+                        );
+                    }
+                    rep
+                }
+                Err(err) => {
+                    if live_stage {
+                        let first: String = format!("{err:#}")
+                            .lines()
+                            .next()
+                            .unwrap_or("bluedraft build failed")
+                            .chars()
+                            .take(220)
+                            .collect();
+                        let (st, ph) = if skip_bake {
+                            (3, "geometry")
+                        } else {
+                            (4, "look_motion")
+                        };
+                        check::emit_live_stage(
+                            &work_dir,
+                            st,
+                            ph,
+                            "error",
+                            &first,
+                            run_id.as_deref(),
+                            None,
+                            None,
+                            None,
+                        );
+                    }
+                    return Err(err);
+                }
+            };
             if json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
@@ -2074,6 +2827,14 @@ fn main() -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&stats)?);
         }
         Commands::Sample(args) => args.run()?,
+        Commands::SceneSample(args) => args.run()?,
+        Commands::SceneCompare(args) => args.run()?,
+        Commands::Lint(args) => args.run()?,
+        Commands::Mechanics { blueprint } => {
+            let input = std::fs::read(blueprint)?;
+            let graph = bluedraft_mechanics::infer(&input).map_err(anyhow::Error::msg)?;
+            println!("{}", serde_json::to_string_pretty(&graph)?);
+        }
         Commands::Preview {
             spec,
             glb,

@@ -547,6 +547,59 @@ fn finish(mesh: &mut Mesh, aspect: f32, depth: f32, bounds: [u32; 4]) -> Option<
     Some(())
 }
 
+fn separated(s: &[Support], width: usize) -> usize {
+    let mut consecutive = 0;
+    let mut best = 0;
+    for row in s.chunks(width) {
+        let parts = row
+            .iter()
+            .filter(|c| c.radius >= 1. && c.offset == 0.5 - c.radius)
+            .count();
+        consecutive = if parts >= 2 { consecutive + 1 } else { 0 };
+        best = consecutive.max(best);
+    }
+    best
+}
+
+// An inferred transverse section is only a possible explanation of
+// visible splits. It has neither a camera, measured depths nor a texture.
+pub(super) fn separated_hull(
+    img: &RgbImage,
+    mask: &GrayImage,
+    profile: &GrayImage,
+    shape: &shape::Fit,
+    thickness: f32,
+) -> Option<(Mesh, [usize; 2])> {
+    let b = bounds(mask).ok()?;
+    let p = bounds(profile).ok()?;
+    let aspect = (b[3] - b[1]) as f32 / (b[2] - b[0]) as f32;
+    let size = Vec3::new(1., aspect, shape.depth);
+    if size.min_element() / size.max_element() < 0.10 {
+        return None;
+    }
+    let [w, h, d] = size
+        .to_array()
+        .map(|v| (v * 106. / size.max_element()).round() as usize + 4);
+    let front = sections(mask, b, w, h, false, None);
+    let side = sections(profile, p, d, h, true, None);
+    let gaps = [separated(&front, w), separated(&side, d)];
+    if gaps[0].min(gaps[1]) < (h / 10).max(5) || front.iter().chain(&side).any(|s| s.cluster >= 8) {
+        return None;
+    }
+    let mut grid = Grid {
+        size: [w, h, d],
+        field: vec![-0.8; w * h * d],
+    };
+    grid.fill(&front, &side, true, shape.planar, None);
+    if !grid.continuous(&front, &side) || !grid.resolve() {
+        return None;
+    }
+    let mut mesh = grid.extract()?;
+    finish(&mut mesh, aspect, shape.depth * thickness, b)?;
+    mesh.fabric = atlas(img, mask, b);
+    Some((mesh, gaps))
+}
+
 pub(super) fn reconstruct(
     img: &RgbImage,
     mask: &GrayImage,
@@ -588,19 +641,6 @@ pub(super) fn reconstruct(
         m.alpha_z = (m.alpha_z - other.alpha_x) * 0.5;
         slant = Some(m);
     }
-    let separated = |s: &[Support], width| {
-        let mut consecutive = 0;
-        let mut best = 0;
-        for row in s.chunks(width) {
-            let parts = row
-                .iter()
-                .filter(|c| c.radius >= 1. && c.offset == 0.5 - c.radius)
-                .count();
-            consecutive = if parts >= 2 { consecutive + 1 } else { 0 };
-            best = consecutive.max(best);
-        }
-        best
-    };
     let gaps = [separated(&front, w), separated(&profile, d)];
     // Avoid spending a second solve on round forms. A short change at a
     // silhouette tip is a poor reason to carve the whole object.

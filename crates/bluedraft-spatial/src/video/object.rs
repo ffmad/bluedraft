@@ -32,7 +32,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
     fs,
-    io::Write,
+    io::{self, Read, Write},
     path::{Path, PathBuf},
     time::Instant,
 };
@@ -98,6 +98,38 @@ pub struct ObjectReport {
     pub preview_direction: Option<[f64; 3]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub suggested_direction: Option<[f64; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject_check: Option<SubjectCheck>,
+}
+
+#[derive(Clone, Default, Debug, Serialize, Deserialize)]
+pub struct SubjectCheckMetrics {
+    pub fg_tracks_tested: usize,
+    pub fg_median_parallax_deg: f64,
+    pub fg_vs_bg_rot_err_px: f64,
+    pub fg_ray_diam_ratio: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_iou: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed_in_frame0_mask: Option<bool>,
+}
+
+#[derive(Clone, Default, Debug, Serialize, Deserialize)]
+pub struct SubjectCheck {
+    pub status: String,
+    pub action: String,
+    #[serde(default)]
+    pub findings: Vec<String>,
+    pub metrics: SubjectCheckMetrics,
+}
+
+#[derive(Clone, Default, Debug)]
+pub struct ObjectVideoOptions {
+    pub seed: Option<[f32; 2]>,
+    pub initial_mask: Option<GrayImage>,
+    pub estimate_focal: bool,
+    pub check_subject: bool,
+    pub check_outlines: bool,
 }
 /// Amount of mask work, not an accuracy score. Temporal counts span all
 /// selected frames. Geometry counts are relative to the temporal pass.
@@ -124,6 +156,8 @@ pub(super) struct Capture {
     dir: PathBuf,
     hash: Digest,
     seed: Option<[f32; 2]>,
+    check_subject: bool,
+    check_outlines: bool,
 }
 
 fn write(path: &Path, data: &[u8]) -> Result<()> {
@@ -139,6 +173,82 @@ fn us(start: Instant) -> u64 {
     start.elapsed().as_micros() as u64
 }
 
+/// Extract frame 0 (+ optional seed outline & evenly spaced checkpoint frames)
+/// using the exact bounded local decoder and `bluedraft.video-first-frame.v1` contract.
+pub fn video_first_frame(
+    input: &Path,
+    out: &Path,
+    seed: Option<[f32; 2]>,
+    outline_out: Option<&Path>,
+    checkpoints: bool,
+    fps: f64,
+    max_dim: u32,
+    hash: Digest,
+) -> Result<serde_json::Value> {
+    ensure!(
+        seed.is_none_or(|p| p.iter().all(|v| (0.0..=1.0).contains(v))),
+        "object seed must be normalized x,y"
+    );
+    let max_frames = if checkpoints { 360 } else { 1 };
+    let frames = decode::decode_local_video(input, fps, max_dim, max_frames)?;
+    ensure!(!frames.is_empty(), "video produced no decodable frames");
+    let f0 = &frames[0];
+    if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)?;
+    }
+    f0.rgb.save(out).with_context(|| format!("saving first frame {}", out.display()))?;
+    let rgb8_sha256 = hash(f0.rgb.as_raw());
+
+    let mut outline_sha256: Option<String> = None;
+    if let (Some(pt), Some(out_mask)) = (seed, outline_out) {
+        let masks = foreground::segment_video(&frames[..1], &[], Some(pt));
+        if let Some(m0) = masks.first() {
+            if let Some(parent) = out_mask.parent().filter(|p| !p.as_os_str().is_empty()) {
+                fs::create_dir_all(parent)?;
+            }
+            m0.save(out_mask)
+                .with_context(|| format!("saving seed outline {}", out_mask.display()))?;
+            outline_sha256 = Some(hash(m0.as_raw()));
+        }
+    }
+
+    let mut ck_json = Vec::new();
+    if checkpoints && frames.len() >= 4 {
+        let n = frames.len();
+        let mut indices = vec![n / 4, n / 2, (n * 3) / 4];
+        indices.sort_unstable();
+        indices.dedup();
+        indices.retain(|&idx| idx > 0 && idx < n && idx < 360);
+        for idx in indices.into_iter().take(3) {
+            let ck = &frames[idx];
+            let ck_path = PathBuf::from(format!("{}.{}.png", out.display(), idx));
+            ck.rgb
+                .save(&ck_path)
+                .with_context(|| format!("saving checkpoint frame {}", ck_path.display()))?;
+            ck_json.push(json!({
+                "frame": idx,
+                "time_ms": ck.time_ms,
+                "rgb8_sha256": hash(ck.rgb.as_raw()),
+            }));
+        }
+    }
+
+    let mut payload = json!({
+        "schema": "bluedraft.video-first-frame.v1",
+        "frame": 0,
+        "width": f0.width,
+        "height": f0.height,
+        "rgb8_sha256": rgb8_sha256,
+    });
+    if let Some(os) = outline_sha256 {
+        payload["outline_sha256"] = json!(os);
+    }
+    if checkpoints {
+        payload["checkpoints"] = json!(ck_json);
+    }
+    Ok(payload)
+}
+
 /// Select one subject on the first upright frame. Decode uses the same bounded
 /// local ffmpeg path as a walkthrough. No depth predictor or lab helper runs.
 /// Expected refusals are serialized, never replaced by a single-photo model.
@@ -150,6 +260,35 @@ pub fn reconstruct_object_video(
     estimate_focal: bool,
     hash: Digest,
 ) -> Result<ObjectReport> {
+    reconstruct_object_video_with_options(
+        input,
+        out,
+        opts,
+        ObjectVideoOptions {
+            seed,
+            initial_mask: None,
+            estimate_focal,
+            check_subject: false,
+            check_outlines: false,
+        },
+        hash,
+    )
+}
+
+pub fn reconstruct_object_video_with_options(
+    input: &Path,
+    out: &Path,
+    opts: &ReconstructVideoOptions,
+    obj_opts: ObjectVideoOptions,
+    hash: Digest,
+) -> Result<ObjectReport> {
+    let ObjectVideoOptions {
+        seed,
+        initial_mask,
+        estimate_focal,
+        check_subject,
+        check_outlines,
+    } = obj_opts;
     let start = Instant::now();
     // Overlap one-time Metal PSO startup (~25-35ms) with video decode + KLT.
     super::metal::warm_up_async();
@@ -170,7 +309,7 @@ pub fn reconstruct_object_video(
     }
     let (frames, mut tracking, mut timing) = track_clip(input, opts)?;
     let t = Instant::now();
-    let masks = foreground::segment_video(&frames, &tracking.tracks, seed);
+    let masks = foreground::segment_video_with_mask(&frames, &tracking.tracks, seed, initial_mask.as_ref());
     let valid_masks = masks
         .iter()
         .filter(|m| m.as_raw().iter().any(|&v| v >= 128))
@@ -182,6 +321,8 @@ pub fn reconstruct_object_video(
         dir: out.into(),
         hash,
         seed,
+        check_subject,
+        check_outlines,
         report: ObjectReport {
             status: "rejected".into(),
             reason: None,
@@ -212,6 +353,7 @@ pub fn reconstruct_object_video(
             next_view: None,
             preview_direction: None,
             suggested_direction: None,
+            subject_check: None,
         },
     };
     if valid_masks < 3 {
@@ -656,6 +798,78 @@ impl Capture {
                 };
             }
         }
+        // Optional interactive Brain outline check over binary `BDVIEW1` pipe (`--check-outlines`).
+        let mut checked_outlines: Vec<Option<GrayImage>> = vec![None; selection.chosen.len()];
+        if self.check_outlines {
+            let mut stdin = io::stdin().lock();
+            let mut stdout = io::stdout().lock();
+            let mut magic = [0u8; 8];
+            if stdin.read_exact(&mut magic).is_ok() && &magic == b"BDVIEW1\n" {
+                let mut sent = 0usize;
+                for (k, &slot) in selection.chosen.iter().enumerate() {
+                    if sent >= 16 {
+                        break;
+                    }
+                    let s = &inputs[slot];
+                    if s.i == 0 || s.i >= 360 {
+                        continue;
+                    }
+                    let (w, h) = s.mask.dimensions();
+                    if w == 0 || h == 0 || w > 1280 || h > 1280 {
+                        continue;
+                    }
+                    let rgb = s.fr.rgb.as_raw();
+                    let mask = s.mask.as_raw();
+                    let rgb_sha = (self.hash)(rgb);
+                    let mask_sha = (self.hash)(mask);
+                    let header = format!("BDVIEW1 {} {} {} {} {}\n", s.i, w, h, rgb_sha, mask_sha);
+                    let expected_tok = (self.hash)(header.as_bytes());
+                    if stdout.write_all(header.as_bytes()).is_err()
+                        || stdout.write_all(rgb).is_err()
+                        || stdout.write_all(mask).is_err()
+                        || stdout.flush().is_err()
+                    {
+                        break;
+                    }
+                    sent += 1;
+                    let mut tok_buf = [0u8; 64];
+                    let mut flag = [0u8; 1];
+                    if stdin.read_exact(&mut tok_buf).is_err() || stdin.read_exact(&mut flag).is_err() {
+                        break;
+                    }
+                    if tok_buf.as_slice() != expected_tok.as_bytes() {
+                        break;
+                    }
+                    if flag[0] == 1 {
+                        let mut next_raw = vec![0u8; (w as usize) * (h as usize)];
+                        if stdin.read_exact(&mut next_raw).is_err() {
+                            break;
+                        }
+                        if next_raw.iter().all(|&v| v == 0 || v == 255) {
+                            if let Some(next_img) = GrayImage::from_raw(w, h, next_raw) {
+                                checked_outlines[k] = Some(next_img);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for (&slot, next_img_opt) in selection.chosen.iter().zip(&checked_outlines) {
+            if let Some(next_img) = next_img_opt {
+                let base_s = &candidates[slot];
+                if let Some(next_sample) = Sample::new(base_s.fr, next_img, base_s.pose, &rec.intrinsics) {
+                    self.report.refinement.changed_views += 1;
+                    for (&a, &b) in inputs[slot].mask.as_raw().iter().zip(next_sample.mask.as_raw()) {
+                        self.report.refinement.added_pixels += usize::from(b > a);
+                        self.report.refinement.removed_pixels += usize::from(a > b);
+                    }
+                    inputs[slot] = Sample {
+                        weight: base_s.weight,
+                        ..next_sample
+                    };
+                }
+            }
+        }
         let samples: Vec<_> = selection.chosen.iter().map(|&i| &inputs[i]).collect();
         self.report.timing.feedback_us = us(t);
         self.report.preview_direction = Some(alignment::preview(&samples, &bounds));
@@ -742,6 +956,125 @@ impl Capture {
         if !scores.is_empty() {
             self.report.check_iou =
                 Some(scores.iter().map(|p| p.1).sum::<f64>() / scores.len() as f64);
+        }
+        if self.check_subject {
+            let mut fg_reproj_errs: Vec<f64> = Vec::new();
+            let mut fg_parallaxes: Vec<f64> = Vec::new();
+            let mut fg_ray_misses: Vec<f64> = Vec::new();
+            let mut fg_tracks_tested = 0usize;
+            for tr in tracks {
+                let mut views: Vec<(sfm::CameraPose, DVec2)> = Vec::new();
+                for &(fi, uv) in &tr.obs {
+                    if fi >= self.masks.len() || !rec.frame_pose_source.get(fi).copied().is_some_and(|s| s.measured()) {
+                        continue;
+                    }
+                    if !inside(&self.masks[fi], uv) {
+                        continue;
+                    }
+                    if let Some(pose) = rec.frame_poses.get(fi).and_then(|p| *p) {
+                        views.push((pose, uv));
+                    }
+                }
+                if views.len() < 2 {
+                    continue;
+                }
+                fg_tracks_tested += 1;
+                let norm_views: Vec<(sfm::CameraPose, DVec2)> = views
+                    .iter()
+                    .map(|&(p, uv)| (p, rec.intrinsics.unproject(uv)))
+                    .collect();
+                if let Some(pt3) = sfm::triangulate_multi_dlt(&norm_views) {
+                    let mut errs = Vec::new();
+                    let mut rays = Vec::new();
+                    for &(p, uv) in &views {
+                        if let Some(proj) = p.project(&rec.intrinsics, pt3) {
+                            errs.push(proj.distance(uv));
+                        }
+                        let c = p.center();
+                        let dir = (pt3 - c).normalize_or_zero();
+                        if dir.length_squared() > 0.5 {
+                            rays.push((c, dir));
+                        }
+                    }
+                    if !errs.is_empty() {
+                        errs.sort_by(|a, b| a.total_cmp(b));
+                        fg_reproj_errs.push(errs[errs.len() / 2]);
+                    }
+                    let mut max_par = 0.0_f64;
+                    let mut max_miss = 0.0_f64;
+                    for a in 0..rays.len() {
+                        for b in (a + 1)..rays.len() {
+                            let cos_a = rays[a].1.dot(rays[b].1).clamp(-1.0, 1.0);
+                            max_par = max_par.max(cos_a.acos().to_degrees());
+                            let cross = rays[a].1.cross(rays[b].1);
+                            let cn = cross.length();
+                            if cn > 1e-4 {
+                                let miss = ((rays[b].0 - rays[a].0).dot(cross)).abs() / cn;
+                                max_miss = max_miss.max(miss);
+                            }
+                        }
+                    }
+                    fg_parallaxes.push(max_par);
+                    fg_ray_misses.push(max_miss);
+                }
+            }
+            fg_reproj_errs.sort_by(|a, b| a.total_cmp(b));
+            fg_parallaxes.sort_by(|a, b| a.total_cmp(b));
+            fg_ray_misses.sort_by(|a, b| a.total_cmp(b));
+            let med = |v: &[f64]| if v.is_empty() { 0.0 } else { v[v.len() / 2] };
+            let p90 = |v: &[f64]| if v.is_empty() { 0.0 } else { v[(v.len() * 9) / 10] };
+            let fg_median_parallax_deg = med(&fg_parallaxes);
+            let fg_vs_bg_rot_err_px = med(&fg_reproj_errs);
+            let diam = (bounds.radius * 2.0).max(1e-3);
+            let fg_ray_diam_ratio = p90(&fg_ray_misses) / diam;
+            let seed_in_frame0_mask = self.seed.and_then(|s| {
+                self.masks.first().map(|m0| {
+                    let x = ((s[0] as f64) * (m0.width().saturating_sub(1) as f64)).round() as u32;
+                    let y = ((s[1] as f64) * (m0.height().saturating_sub(1) as f64)).round() as u32;
+                    x < m0.width() && y < m0.height() && m0.get_pixel(x, y)[0] >= 128
+                })
+            });
+            let mut findings = Vec::new();
+            if fg_tracks_tested < 8 {
+                findings.push("insufficient_subject_tracks".to_string());
+            }
+            if seed_in_frame0_mask == Some(false) {
+                findings.push("tap_off_surface".to_string());
+            }
+            if fg_median_parallax_deg < 2.0 {
+                findings.push("low_subject_parallax".to_string());
+            }
+            if self.report.check_iou.is_some_and(|v| v < 0.35) {
+                findings.push("unstable_outline".to_string());
+            }
+            let motion_violation = fg_ray_diam_ratio > 2.2
+                || fg_vs_bg_rot_err_px > 120.0
+                || (fg_median_parallax_deg < 1.0 && fg_vs_bg_rot_err_px > 60.0);
+            if motion_violation {
+                findings.push("subject_motion_vs_camera".to_string());
+            }
+            let (status, action) = if motion_violation || findings.iter().any(|f| f == "tap_off_surface") {
+                ("rejected", "reject")
+            } else if fg_tracks_tested < 8 {
+                ("weak_evidence", "none")
+            } else if !findings.is_empty() {
+                ("warn", "none")
+            } else {
+                ("consistent", "none")
+            };
+            self.report.subject_check = Some(SubjectCheck {
+                status: status.to_string(),
+                action: action.to_string(),
+                findings,
+                metrics: SubjectCheckMetrics {
+                    fg_tracks_tested,
+                    fg_median_parallax_deg,
+                    fg_vs_bg_rot_err_px,
+                    fg_ray_diam_ratio,
+                    check_iou: self.report.check_iou,
+                    seed_in_frame0_mask,
+                },
+            });
         }
         self.report.timing.fusion_us = us(t);
         self.report.frames = samples.iter().map(|s| s.i).collect();

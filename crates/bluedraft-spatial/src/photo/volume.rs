@@ -497,6 +497,18 @@ pub(super) fn fit_guided(
     }
     if let Some(prior) = field {
         prior.guide(&inside, w, h, thickness, &mut front, &mut rear, &mut shape);
+        if limit > 128 && side.is_none() {
+            if let Some((mut mesh, gaps)) = prior
+                .lateral(&shape)
+                .and_then(|p| hull::separated_hull(img, mask, &p, &shape, thickness))
+            {
+                shape.evidence["depth_width_ratio"] = json!(shape.depth * thickness);
+                shape.evidence["section"] = json!({"separated_rows":gaps,"provenance":"inferred"});
+                shape.evidence["volume_model"] = json!("inferred_sections");
+                shape.evidence["appearance"] = appearance::finish(&mut mesh);
+                return Ok((mesh, shape.evidence));
+            }
+        }
     }
     // Smooth in the interior only. Zero-valued samples outside the subject
     // would bevel both faces all the way to the midplane.

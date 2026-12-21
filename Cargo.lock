@@ -95,6 +95,8 @@ dependencies = [
  "anyhow",
  "bluedraft-core",
  "bluedraft-environment",
+ "bluedraft-mechanics",
+ "bluedraft-rig",
  "clap",
  "image",
  "serde",
@@ -123,6 +125,7 @@ version = "0.10.2"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
+ "bluedraft-mechanics",
  "bluedraft-spatial",
  "glam",
  "gltf",
@@ -148,9 +151,18 @@ dependencies = [
  "anyhow",
  "base64 0.22.1",
  "bluedraft-core",
+ "bluedraft-rig",
  "image",
  "serde_json",
  "toml",
+]
+
+[[package]]
+name = "bluedraft-mechanics"
+version = "0.10.2"
+dependencies = [
+ "glam",
+ "serde_json",
 ]
 
 [[package]]
@@ -179,6 +191,15 @@ dependencies = [
  "serde",
  "serde_json",
  "toml",
+]
+
+[[package]]
+name = "bluedraft-rig"
+version = "0.10.2"
+dependencies = [
+ "glam",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

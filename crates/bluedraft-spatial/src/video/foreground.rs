@@ -1014,6 +1014,18 @@ pub fn segment_video(
     tracks: &[FeatureTrack],
     seed: Option<[f32; 2]>,
 ) -> Vec<GrayImage> {
+    segment_video_with_mask(frames, tracks, seed, None)
+}
+
+/// Segment an object video using an optional Brain-refined frame-0 binary mask (`0` / `255`).
+/// When supplied, frame 0 starts directly from the verified mask instead of blind heuristics,
+/// and subsequent frames track/propagate forward from it.
+pub fn segment_video_with_mask(
+    frames: &[DecodedVideoFrame],
+    tracks: &[FeatureTrack],
+    seed: Option<[f32; 2]>,
+    initial_mask: Option<&GrayImage>,
+) -> Vec<GrayImage> {
     let mut pairs = vec![Vec::new(); frames.len()];
     for t in tracks {
         for obs in t.obs.windows(2) {
@@ -1029,6 +1041,27 @@ pub fn segment_video(
     let mut tap_lost = false;
     for (i, f) in frames.iter().enumerate() {
         let im = &f.rgb;
+        if i == 0 {
+            if let Some(ext) = initial_mask {
+                let mut m0 = GrayImage::new(im.width(), im.height());
+                let (ew, eh) = ext.dimensions();
+                let (iw, ih) = im.dimensions();
+                if ew > 0 && eh > 0 && iw > 0 && ih > 0 {
+                    for y in 0..ih {
+                        let sy = ((y as u64 * eh as u64) / ih as u64).min(eh as u64 - 1) as u32;
+                        for x in 0..iw {
+                            let sx = ((x as u64 * ew as u64) / iw as u64).min(ew as u64 - 1) as u32;
+                            m0.put_pixel(x, y, image::Luma([if ext.get_pixel(sx, sy)[0] >= 128 { 255 } else { 0 }]));
+                        }
+                    }
+                }
+                if m0.as_raw().iter().any(|&v| v == 255) {
+                    previous_clutter = !coherent_frame(im);
+                    masks.push(m0);
+                    continue;
+                }
+            }
+        }
         let tap = if i == 0 { seed } else { None };
         let mut small = Vec::new();
         let mask = (|| -> Result<GrayImage> {

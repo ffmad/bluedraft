@@ -9,12 +9,12 @@
 //! Uses parallel multi-core coordinate pattern search + Hooke-Jeeves combined
 //! extrapolation steps so 3–8 parameters converge in ~1–5 seconds with zero
 //! LLM turns.
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{ensure, Context, Result};
 use bluedraft_engine::dfm::{run_dfm_check, DfmOptions, DfmProcess};
 use bluedraft_engine::diff::{diff_against_prepared, prepare_reference, EdgeDiffReport, PreparedReference};
 use bluedraft_engine::mesh::OrthoView;
-use bluedraft_engine::schema::{BlueprintSpec, Provenance, VarInput};
-use bluedraft_engine::solve::{solve_blueprint, try_var_overrides, SolvedBlueprint};
+use bluedraft_engine::schema::{BlueprintSpec, VarInput};
+use bluedraft_engine::solve::{solve_blueprint, SolvedBlueprint};
 use bluedraft_engine::verify_mech::verify_mechanics;
 use bluedraft_project::bind_sculta;
 use serde::{Deserialize, Serialize};
@@ -53,6 +53,7 @@ pub struct FitVarsOptions {
     pub out_dir: Option<PathBuf>,
     /// When true and loss strictly improves, surgically write updated `[vars]` back to `<spec>`.
     pub commit: bool,
+    pub expected_source: Option<String>,
     /// Couple articulated CoM & tip-over stability (`verify_mech`) into the objective.
     pub balance: bool,
     /// Target minimum signed tip-over margin in mm when `balance == true` (default 4.0 mm).
@@ -74,6 +75,7 @@ impl Default for FitVarsOptions {
             target_iou: 0.985,
             out_dir: None,
             commit: false,
+            expected_source: None,
             balance: false,
             min_margin_mm: 4.0,
             dfm_process: None,
@@ -103,6 +105,7 @@ pub struct VarChange {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FitVarsReport {
     pub spec_path: String,
+    pub source_sha256: String,
     pub blueprint_name: String,
     pub optimized_vars: Vec<String>,
     pub before_loss: f64,
@@ -207,69 +210,16 @@ fn discover_params(
     requested: &[String],
     max_delta_frac: f64,
 ) -> Result<Vec<ParamMeta>> {
-    let solved = solve_blueprint(spec)?;
-    let spatial_bound = spec
-        .layout
-        .as_ref()
-        .and_then(|l| l.spatial_revision.as_ref())
-        .is_some();
-
-    let extract_scalar = |name: &str, input: &VarInput, explicit: bool| -> Option<(f64, Option<f64>, Option<f64>)> {
-        match input {
-            VarInput::Number(v) => Some((*v, None, None)),
-            VarInput::Detailed(d) => {
-                if !explicit && d.provenance == Provenance::Measured {
-                    return None;
-                }
-                if let Some(init) = d.initial {
-                    Some((init, d.min, d.max))
-                } else if let Some(expr) = &d.expr {
-                    let trimmed = expr.trim();
-                    trimmed.parse::<f64>().ok().map(|v| (v, d.min, d.max))
-                } else {
-                    None
-                }
-            }
-            VarInput::Expr(expr) => {
-                // Only treat as editable scalar if it is a pure numeric literal or explicitly requested
-                let trimmed = expr.trim();
-                if let Ok(v) = trimmed.parse::<f64>() {
-                    Some((v, None, None))
-                } else if explicit {
-                    solved.vars.get(name).copied().map(|v| (v, None, None))
-                } else {
-                    None
-                }
-            }
-        }
-    };
-
+    crate::reference_controls::validate_targets(spec,requested)?;
+    ensure!(max_delta_frac.is_finite() && max_delta_frac > 0., "invalid fit range");
     let mut params = Vec::new();
     let names: Vec<String> = if requested.is_empty() {
         spec.vars.keys().cloned().collect()
     } else {
         requested.to_vec()
     };
-    let explicit = !requested.is_empty();
-
     for name in names {
-        let input = spec
-            .vars
-            .get(&name)
-            .with_context(|| format!("variable {name:?} not found in [vars]"))?;
-        if !explicit && spatial_bound && name == "span" {
-            // Preserve spatial review span anchor unless explicitly requested.
-            continue;
-        }
-        let Some((val, d_min, d_max)) = extract_scalar(&name, input, explicit) else {
-            if explicit {
-                bail!("variable {name:?} is not a numeric scalar in [vars]");
-            }
-            continue;
-        };
-        if !val.is_finite() {
-            continue;
-        }
+        let Some((val,d_min,d_max))=crate::reference_controls::editable(spec,&name) else {continue};
         let mag = val.abs().max(1e-3);
         let default_lo = if val > 0.0 {
             (val * (1.0 - max_delta_frac)).max(1e-5)
@@ -437,6 +387,7 @@ fn evaluate_candidate(
     let Some((glb_path, solved)) = compile_candidate_glb(&spec, geom, scratch, tag)? else {
         return Ok(None);
     };
+    if crate::reference_controls::preserved(base_spec,&solved.vars).is_err(){return Ok(None);}
     if let Some(rep_path) = spatial_report {
         let audit_ok = bluedraft_engine::spatial::audit(rep_path, &spec, &glb_path)
             .map(|a| a.passed)
@@ -524,88 +475,6 @@ fn evaluate_candidate(
 /// Surgically update numeric literals inside `[vars]` while preserving user
 /// comments and formatting. Falls back to canonical TOML serialization only if
 /// a variable cannot be patched in place.
-fn commit_vars_to_spec(spec_path: &Path, base_spec: &BlueprintSpec, best: &BTreeMap<String, f64>) -> Result<()> {
-    let raw = fs::read_to_string(spec_path)?;
-    let mut lines: Vec<String> = raw.lines().map(String::from).collect();
-    let mut in_vars = false;
-    let mut patched_keys = BTreeMap::<String, bool>::new();
-    for k in best.keys() {
-        patched_keys.insert(k.clone(), false);
-    }
-
-    for line in &mut lines {
-        let trimmed = line.trim();
-        if trimmed.starts_with('[') {
-            in_vars = trimmed == "[vars]";
-            continue;
-        }
-        if !in_vars || trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        let Some((lhs, rhs)) = line.split_once('=') else {
-            continue;
-        };
-        let key = lhs.trim();
-        if let Some(&val) = best.get(key) {
-            let comment = rhs
-                .find('#')
-                .map(|i| format!(" {}", rhs[i..].trim()))
-                .unwrap_or_default();
-            let rhs_val = rhs.split('#').next().unwrap_or("").trim();
-            // Surgically replace scalar numbers, numeric strings, OR `initial=...` inside inline tables.
-            let key_owned = key.to_string();
-            if rhs_val.starts_with('{') {
-                if let Some(pos) = rhs_val.find("initial") {
-                    let after = &rhs_val[pos + "initial".len()..];
-                    if let Some(eq) = after.find('=') {
-                        let val_start = pos + "initial".len() + eq + 1;
-                        let tail = &rhs_val[val_start..];
-                        let val_end = tail
-                            .find([',', '}'])
-                            .map(|i| val_start + i)
-                            .unwrap_or(rhs_val.len());
-                        let mut updated = String::new();
-                        updated.push_str(&rhs_val[..val_start]);
-                        updated.push_str(&format!("{val:.6}"));
-                        updated.push_str(&rhs_val[val_end..]);
-                        *line = format!("{lhs}= {updated}{comment}");
-                        patched_keys.insert(key_owned, true);
-                    }
-                }
-            } else {
-                let formatted = if rhs_val.starts_with('"') {
-                    format!("\"{val:.6}\"")
-                } else {
-                    format!("{val:.6}")
-                };
-                let new_line = format!("{lhs}= {formatted}{comment}");
-                *line = new_line;
-                patched_keys.insert(key_owned, true);
-            }
-        }
-    }
-
-    let all_surgical = patched_keys.values().all(|&ok| ok);
-    let final_text = if all_surgical {
-        let mut s = lines.join("\n");
-        if raw.ends_with('\n') {
-            s.push('\n');
-        }
-        // Validate surgical edit parses and passes solve_blueprint before touching disk.
-        let check_spec: BlueprintSpec = toml::from_str(&s)?;
-        let solved = solve_blueprint(&check_spec)?;
-        ensure!(solved.passed, "surgically patched spec failed constraints");
-        s
-    } else {
-        let (_, patched_spec) = try_var_overrides(base_spec, best)?;
-        let solved = solve_blueprint(&patched_spec)?;
-        ensure!(solved.passed, "patched spec failed constraints");
-        toml::to_string_pretty(&patched_spec)?
-    };
-    fs::write(spec_path, final_text)?;
-    Ok(())
-}
-
 fn round4(v: f64) -> f64 {
     (v * 10_000.0).round() / 10_000.0
 }
@@ -643,16 +512,19 @@ pub fn run_fit_vars(spec_path: &Path, opts: &FitVarsOptions) -> Result<FitVarsRe
         .unwrap_or_else(|| PathBuf::from("."));
     let raw_spec = fs::read_to_string(&spec_abs)
         .with_context(|| format!("reading blueprint {}", spec_abs.display()))?;
+    let source_sha256=bluedraft_engine::digest::sha256_hex(raw_spec.as_bytes());
+    ensure!(opts.expected_source.as_ref().is_none_or(|x|x==&source_sha256),"stale source digest");
     let base_spec: BlueprintSpec =
         toml::from_str(&raw_spec).with_context(|| format!("parsing {}", spec_abs.display()))?;
 
-    let geom = prepare_geometry_source(&base_spec, &spec_dir)?;
+
     let spatial_report = base_spec
         .layout
         .as_ref()
         .and_then(|l| l.spatial_revision.as_ref())
         .and_then(|_| bluedraft_engine::spatial::project_report(&spec_abs));
     let params = discover_params(&base_spec, &opts.vars, opts.max_delta_frac)?;
+    let geom = prepare_geometry_source(&base_spec, &spec_dir)?;
     let scale_from_meters = 1.0 / base_spec.meta.units.to_meters();
 
     let search_refs: Vec<PreparedReference> = opts
@@ -1216,7 +1088,9 @@ pub fn run_fit_vars(spec_path: &Path, opts: &FitVarsOptions) -> Result<FitVarsRe
 
     let mut committed = false;
     if opts.commit && improved && !changed_vars.is_empty() {
-        commit_vars_to_spec(&spec_abs, &base_spec, &final_vars)?;
+        let edits=final_vars.iter().filter(|(name,_)|changed_vars.contains_key(*name))
+            .map(|(k,v)|(k.clone(),*v)).collect();
+        crate::reference_controls::commit(&spec_abs, &raw_spec, &edits)?;
         committed = true;
     }
 
@@ -1229,6 +1103,7 @@ pub fn run_fit_vars(spec_path: &Path, opts: &FitVarsOptions) -> Result<FitVarsRe
     };
 
     let report = FitVarsReport {
+        source_sha256,
         spec_path: spec_abs.display().to_string(),
         blueprint_name: base_spec.meta.name.clone(),
         optimized_vars: params.iter().map(|p| p.name.clone()).collect(),

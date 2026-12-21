@@ -341,7 +341,7 @@ pub fn reconstruct_with_shape(op: Options, profile_depth: Option<&Path>, prior: 
                 }
             }
         }
-        let field = prior.map(|src| shape_field::Field3::read(src, a, m)).transpose()?;
+        let field = prior.map(|src| shape_field::Field3::read(src, a, m, op.image.as_deref())).transpose()?;
         let (mesh, mut evidence) = volume::fit_guided(
             a,
             m,

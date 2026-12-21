@@ -207,6 +207,10 @@ bluedraft project inspect design.bdproject
 
 Pack collects child blueprints, declared dependencies, matching Sculta files, local envelope reference images, bake configuration and decal maps. Use a root-level `bake_config.json` with project-relative decal paths. Include additional files such as material maps or notes with repeated `--include relative/path` flags. Keep external tools and credentials outside the project. Inspect the file list before sharing.
 
+### Blueprint ink
+
+See [Blueprint ink](docs/blueprint-ink.md) for pose-driven outlines, editable project settings and native texture export for external renderers.
+
 ### Portable presentation settings
 
 Place [`look.bdlook.json`](schemas/bdlook-v1.schema.json) beside the root

@@ -8,6 +8,9 @@ use std::collections::BTreeMap;
 ///   `sculta_x = bp_x`, `sculta_y = -bp_z`, `sculta_z = bp_y`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BlueprintSpec {
+    /// Independent objects, contacts and attachment rules for interactive placement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mechanics: Option<serde_json::Value>,
     pub meta: MetaSpec,
     /// Optional native solid layout. Resolved again on every parameter trial.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -37,6 +40,11 @@ pub struct BlueprintSpec {
     /// Automatically emitted into `solved_params.sculta` for organic `extrude2d` / `loft` sculpting.
     #[serde(default)]
     pub contours: BTreeMap<String, Vec<[f64; 2]>>,
+    /// Optional declarative 2D parametric constraint sketches (`[[sketches]]`) solved by
+    /// Levenberg-Marquardt nonlinear least squares, feeding `contours`, `plan_missing` DoF diagnostics,
+    /// and upstream analytic STEP B-Rep export.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sketches: Vec<crate::sketch::SketchSpec>,
     /// Declarative mechatronics simulation layer (`[sim]`): state variables, joint/tick rules,
     /// live dynamic displays (`CanvasTexture`), reactive LED indicators, and continuous audio cues.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -265,6 +273,13 @@ impl ExprOrNum {
         match self {
             ExprOrNum::Num(v) => format!("{v}"),
             ExprOrNum::Expr(s) => s.clone(),
+        }
+    }
+
+    pub fn as_num(&self) -> Option<f64> {
+        match self {
+            ExprOrNum::Num(v) => Some(*v),
+            ExprOrNum::Expr(s) => s.trim().parse::<f64>().ok(),
         }
     }
 }
@@ -546,14 +561,16 @@ fn default_one() -> f64 {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SequenceStepSpec {
     pub joint: String,
-    #[serde(default)]
+    #[serde(default, alias = "t_start")]
     pub start_s: f64,
     #[serde(default = "default_step_duration")]
     pub duration_s: f64,
+    #[serde(default, alias = "t_end", skip_serializing_if = "Option::is_none")]
+    pub end_s: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub from: Option<f64>,
+    pub from: Option<ExprOrNum>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub to: Option<f64>,
+    pub to: Option<ExprOrNum>,
     /// `"smooth"` | `"linear"` | `"snap"` | `"spring"` | `"pulse"`
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub easing: Option<String>,
@@ -593,8 +610,8 @@ pub struct JointSpec {
     pub pivot: [ExprOrNum; 3],
     #[serde(default = "default_hinge_axis")]
     pub axis: [f64; 3],
-    /// Range `[min, max]` in degrees (hinge/spin/pop_pivot/screw/oscillate/bayonet) or blueprint units (slide).
-    pub range: [f64; 2],
+    /// Range `[min, max]` in degrees (hinge/spin/pop_pivot/screw/oscillate/bayonet) or blueprint units (slide). Accepts numbers or `[vars]` expressions.
+    pub range: [ExprOrNum; 2],
     /// Optional default/resting value inside `range` (e.g. balanced dial setting `120.0` deg = `1/250s`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initial: Option<f64>,
@@ -639,6 +656,116 @@ fn default_joint_clearance() -> f64 {
 }
 fn default_anim_duration() -> f64 {
     1.8
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClearanceBasis {
+    Radial,
+    Diametral,
+}
+
+impl ClearanceBasis {
+    pub fn label(self) -> &'static str {
+        match self {
+            ClearanceBasis::Radial => "radial",
+            ClearanceBasis::Diametral => "diametral",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FitClass {
+    Clearance,
+    Location,
+    Press,
+}
+
+impl FitClass {
+    pub fn label(self) -> &'static str {
+        match self {
+            FitClass::Clearance => "clearance",
+            FitClass::Location => "location",
+            FitClass::Press => "press",
+        }
+    }
+}
+
+fn default_zero_tol_pair() -> [ExprOrNum; 2] {
+    [ExprOrNum::Num(0.0), ExprOrNum::Num(0.0)]
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PegSocketMateSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    pub peg: String,
+    pub socket: String,
+    pub nominal: ExprOrNum,
+    pub clearance_basis: ClearanceBasis,
+    pub fit_class: FitClass,
+    pub min_clearance: ExprOrNum,
+    pub max_clearance: ExprOrNum,
+    pub peg_diameter: ExprOrNum,
+    pub socket_diameter: ExprOrNum,
+    #[serde(default = "default_zero_tol_pair")]
+    pub peg_tolerance: [ExprOrNum; 2],
+    #[serde(default = "default_zero_tol_pair")]
+    pub socket_tolerance: [ExprOrNum; 2],
+    pub insertion_axis: [f64; 3],
+    pub insertion_depth: ExprOrNum,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approach_distance: Option<ExprOrNum>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_axis_offset: Option<ExprOrNum>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_angle_deg: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peg_port: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub socket_port: Option<String>,
+    #[serde(default)]
+    pub obstacles: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub units: Option<Units>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steps: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SeatFaceMateSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    pub part: String,
+    pub support: String,
+    pub normal: [f64; 3],
+    #[serde(default = "default_zero_expr")]
+    pub nominal_gap: ExprOrNum,
+    pub min_gap: ExprOrNum,
+    pub max_gap: ExprOrNum,
+    #[serde(default = "default_zero_tol_pair")]
+    pub part_tolerance: [ExprOrNum; 2],
+    #[serde(default = "default_zero_tol_pair")]
+    pub support_tolerance: [ExprOrNum; 2],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_contact_ratio: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approach_distance: Option<ExprOrNum>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tilt_deg: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part_port: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub support_port: Option<String>,
+    #[serde(default)]
+    pub obstacles: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub units: Option<Units>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steps: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -700,6 +827,12 @@ pub enum ConstraintSpec {
         #[serde(default = "default_port_tol")]
         max_offset: f64,
     },
+    /// Typed static peg-in-socket mate driven by a single nominal diameter, explicit
+    /// radial/diametral clearance basis, signed manufacturing tolerances, and insertion sweep.
+    PegSocket(PegSocketMateSpec),
+    /// Typed static face-seating mate verifying signed gap extrema, projected contact area
+    /// (with holes), face alignment, and unobstructed linear seating approach.
+    SeatFace(SeatFaceMateSpec),
 }
 
 fn default_ground_tol() -> f64 {
@@ -746,6 +879,7 @@ pub enum SimValue {
 #[serde(rename_all = "snake_case")]
 pub enum SimVarKind {
     #[default]
+    #[serde(alias = "float", alias = "int")]
     Number,
     Enum,
     Bool,
@@ -1078,6 +1212,9 @@ impl SimSpec {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct BuildPipelineSpec {
+    /// Portable bind-space blueprint-to-material transitions on named parts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ink: Vec<crate::ink::Ink>,
     /// Editable local geometry evaluated before mounting a part or applying motion.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub forms: Vec<crate::forms::Form>,
@@ -1308,7 +1445,9 @@ pub fn schema_reference_json() -> serde_json::Value {
             "motion_profile": ["ping_pong", "momentary", "continuous", "ratchet_step", "flyback"],
             "driven_mode": ["gear", "trigger_start", "trigger_reset", "step"],
             "sequence_easing": ["smooth", "linear", "snap", "spring", "pulse"],
-            "constraint_kind": ["inside", "clear", "embed", "sweep_clear", "grounded", "stable_com", "port_align"],
+            "constraint_kind": ["inside", "clear", "embed", "sweep_clear", "grounded", "stable_com", "port_align", "peg_socket", "seat_face"],
+            "clearance_basis": ["radial", "diametral"],
+            "fit_class": ["clearance", "location", "press"],
             "lighting_preset": ["studio", "editorial_sunlit", "overcast_daylight", "gallery_dramatic"],
             "lighting_tone_mapping": ["agx", "aces", "neutral"],
             "lighting_gobo": ["none", "foliage_dapple", "venetian_blinds", "window_grid"],
@@ -1323,7 +1462,9 @@ pub fn schema_reference_json() -> serde_json::Value {
             "sweep_clear": ["joint", "obstacles?", "min_gap?", "steps?"],
             "grounded": ["part", "tolerance?"],
             "stable_com": ["base_part", "joint?", "min_margin?"],
-            "port_align": ["a", "b", "max_offset?"]
+            "port_align": ["a", "b", "max_offset?"],
+            "peg_socket": ["id?", "peg", "socket", "nominal", "clearance_basis (radial|diametral)", "fit_class (clearance|location|press)", "min_clearance", "max_clearance", "peg_diameter", "socket_diameter", "peg_tolerance? ([lo,hi])", "socket_tolerance? ([lo,hi])", "insertion_axis ([x,y,z])", "insertion_depth", "approach_distance?", "max_axis_offset?", "max_angle_deg?", "peg_port?", "socket_port?", "obstacles?", "units?", "steps? (8..=256)"],
+            "seat_face": ["id?", "part", "support", "normal ([x,y,z])", "nominal_gap?", "min_gap", "max_gap", "part_tolerance? ([lo,hi])", "support_tolerance? ([lo,hi])", "min_contact_ratio?", "approach_distance?", "max_tilt_deg?", "part_port?", "support_port?", "obstacles?", "units?", "steps? (8..=256)"]
         },
         "material_rule_fields": [
             "part_or_material (glob matching part.id, mesh.name, or material.name)",
@@ -1345,13 +1486,32 @@ pub fn schema_reference_json() -> serde_json::Value {
             "dfm": "bluedraft dfm root.bp.toml assembled.glb --process fdm|sla|mold|cnc [--heatmap] [--out dfm_report.json] [--strict]",
             "verify_tex": "bluedraft verify-tex root.bp.toml animated.glb --strict",
             "forms": "bluedraft forms part.bp.toml [--source original.glb] --out candidate.glb. [[build.forms]] target, kind (panel, sweep, hollow), params, rotation_deg?, translation?. Numeric strings reference solved vars.",
-            "geometry": { "source": "[build].root_sculta", "libraries": "[build].geometry_libraries = ['shapes.sculta'] (one def per line)", "binding": "_width = 1 # @bluedraft W" },
+            "geometry": { "source": "[build].root_sculta", "libraries": "[build].geometry_libraries = ['kit.sculta'] (one def per line)", "binding": "_width = 1 # @bluedraft W" },
+            "kit": "bluedraft kit --out kit.sculta (generates 137 universal watertight CAD, organic, nature & living-creature helpers across 10 families: solids/shells/capsules, living anatomy [humans/animals/birds/fish], nature/botany/geology, soft goods/vessels, structural/architecture/furniture, cutouts/seals, turned/vehicles/robotics hardware, vents/grilles/fins, tubes/handles/links, patterns & PBR finishes)",
             "preflight": "bluedraft build root.bp.toml --preflight --native-only --json",
-            "build": "bluedraft build root.bp.toml [--native-only] [--force] [--skip-bake] [--dfm-process fdm|sla|mold|cnc] [--strict]",
+            "build": "bluedraft build root.bp.toml [--native-only] [--force] [--skip-bake] [--dfm-process fdm|sla|mold|cnc] [--strict] [--json]",
+            "check": "bluedraft check root.bp.toml [--skip-bake] [--strict] [--sheet checks/check_sheet.png] [--json] (single-call build + auto-discovered refs/ diffs + gltf_validator + composite sheet + actionable defect hints)",
             "animate": "bluedraft animate root.bp.toml baked.glb --out animated.glb",
             "sample": "bluedraft sample animated.glb --clip seq_open --frame 12 --fps 24 --out pose.glb",
             "preview": "bluedraft preview root.bp.toml baked.glb --out-dir preview --out-html viewer.html",
             "publish": "bluedraft publish root.bp.toml animated.glb --target game|threejs|godot|unreal|print|all --out-dir dist [--ktx2] [--meshopt]"
+        },
+        "companion_configs": {
+            "bake_config.json": {
+                "resolution": 2048,
+                "exclude_from_atlas": ["status_led", "lens_glass"],
+                "materials": { "mesh_or_part": { "color": "#a4a095", "metallic": 0.78, "roughness": 0.34, "grain": "bead|brushed|spun|cast", "grain_amp": 0.08 } },
+                "decals": [{ "mesh": "lower_shell", "file": "decals/logo.png", "face": "+z|-z|+x|-x|+y|-y", "center": [0.0, 12.0, 13.0], "size": [14.0, 4.0], "rotation_deg": 0.0 }]
+            },
+            "review.json": {
+                "clay": { "model": "root_raw.glb", "reference": "refs/concept_hero.jpg", "question": "Does the silhouette match?", "az": 25, "el": 18, "fov": 38 }
+            },
+            "production.json": {
+                "poses": [{ "name": "open", "clip": "seq_open", "time": 1.5, "expectChange": true }],
+                "views": [],
+                "include": ["refs/concept_hero.jpg"],
+                "edit": { "var_name": 12.0 }
+            }
         }
     })
 }
@@ -1465,7 +1625,9 @@ pub fn schema_reference_text() -> String {
 - motion_profile : ping_pong | momentary | continuous | ratchet_step | flyback
 - driven_by.mode : gear | trigger_start | trigger_reset | step
 - sequence.easing: smooth | linear | snap | spring | pulse
-- constraint.kind: inside | clear | embed | sweep_clear | grounded | stable_com | port_align
+- constraint.kind: inside | clear | embed | sweep_clear | grounded | stable_com | port_align | peg_socket | seat_face
+- clearance_basis: radial | diametral
+- fit_class      : clearance | location | press (snap deferred)
 
 ## Canonical Part, Joint & Sequence Skeleton
 [[parts]]
@@ -1521,6 +1683,32 @@ kind = "stable_com"      # fields: base_part, joint?, min_margin?
 base_part = "base_shell"
 min_margin = 5.0
 
+[[constraints]]
+kind = "peg_socket"      # single-nominal mate: peg, socket, nominal, clearance_basis (radial|diametral), fit_class (clearance|location|press), min_clearance, max_clearance, peg_diameter, socket_diameter, peg_tolerance?, socket_tolerance?, insertion_axis, insertion_depth, approach_distance?, max_axis_offset?, max_angle_deg?, peg_port?, socket_port?, obstacles?, units?, steps?
+id = "dowel_fit"
+peg = "dowel_pin"
+socket = "housing_block"
+nominal = "d_nom"
+clearance_basis = "radial"
+fit_class = "clearance"
+min_clearance = 0.04
+max_clearance = 0.18
+peg_diameter = "d_nom - 0.16"
+socket_diameter = "d_nom + 0.04"
+insertion_axis = [0.0, -1.0, 0.0]
+insertion_depth = 10.0
+
+[[constraints]]
+kind = "seat_face"       # seated-face mate: part, support, normal, nominal_gap?, min_gap, max_gap, part_tolerance?, support_tolerance?, min_contact_ratio?, approach_distance?, max_tilt_deg?, part_port?, support_port?, obstacles?, units?, steps?
+id = "flange_seat"
+part = "top_flange"
+support = "housing_block"
+normal = [0.0, 1.0, 0.0]
+nominal_gap = 0.0
+min_gap = -0.02
+max_gap = 0.08
+min_contact_ratio = 0.5
+
 [[material_rules]]
 part_or_material = "*mesh_or_part_glob*"  # matches part.id, baked mesh.name, or material.name
 roughness_min = 0.20
@@ -1563,7 +1751,9 @@ require_emissive = false
   [build].geometry_libraries = ["shapes.sculta"] loads reusable Sculta def expressions.
   Bind a scalar in the main recipe with: _width = 1 # @bluedraft W
   bluedraft build root.bp.toml --preflight --native-only --json
-  bluedraft build root.bp.toml --native-only --strict
+  bluedraft build root.bp.toml --native-only --strict --json
+  bluedraft check root.bp.toml [--skip-bake] [--strict] [--sheet checks/check_sheet.png] [--json]
+  bluedraft kit --out kit.sculta
   bluedraft animate root.bp.toml baked.glb --out animated.glb
   bluedraft sample animated.glb --list
   bluedraft sample animated.glb --clip seq_open --frame 12 --fps 24 --out pose.glb
@@ -1572,4 +1762,1009 @@ require_emissive = false
 "#,
         env!("CARGO_PKG_VERSION")
     )
+}
+
+/// Ultra-dense 1-page authoring cheat sheet covering TOML, [build], bake_config.json,
+/// review.json, production.json, kit.sculta primitives, and single-call `bluedraft check`.
+pub fn schema_reference_compact() -> String {
+    format!(
+        r##"# BlueDraft v{} — 1-Page Authoring Cheat Sheet (`bluedraft schema --compact`)
+
+## Coordinates
+- Blueprint/glTF (Y-up): X=right, Y=up (0..H grounded), Z=front(+)/back(-)
+- Sculta (Z-up): sculta_x = bp_x, sculta_y = -bp_z, sculta_z = bp_y
+
+## Exact Enums (copy verbatim — common traps: use `pos` not `position`, `duration_s` not `end_s`, `kind` required on constraints)
+- units          : mm | cm | m
+- role           : shell_outer | shell_lid | internal | removable | non_manufactured | fastener | port_hardware | optics | structure
+- shape          : box | rounded_box | cylinder | capsule | sphere
+- material_class : matte_polymer | glossy_polymer | anodized_metal | brushed_steel | dark_rubber | pcb_fr4 | battery_cell | copper_gold | glass_optic | emissive_led | team_paint | concrete_stone
+- joint.kind     : hinge | slide | pop_pivot | spin | screw | oscillate | bayonet
+- motion_profile : ping_pong | momentary | continuous | ratchet_step | flyback
+- sequence.easing: smooth | linear | snap | spring | pulse
+- constraint.kind: grounded(part) | inside(part,container) | clear(a,b,min_gap) | embed(a,b,min_embed) | sweep_clear(joint,obstacles,min_gap) | stable_com(base_part) | port_align(a,b) | peg_socket(peg,socket,nominal,clearance_basis,fit_class,...) | seat_face(part,support,normal,min_gap,max_gap,...)
+- mate enums     : clearance_basis = radial | diametral; fit_class = clearance | location | press (snap deferred)
+- dfm_process    : fdm | sla | mold | cnc
+
+## Minimal Valid Blueprint Skeleton (root.bp.toml)
+```toml
+[meta]
+name = "My Assembly"
+category = "product"
+units = "mm"
+
+[envelope]
+width = "W"
+height = "H"
+depth = "D"
+
+[vars]
+W = 64.0
+H = 50.0
+D = 26.0
+wall = 1.8
+
+[build]
+root_sculta = "root.sculta"
+geometry_libraries = ["kit.sculta"]
+bake_config = "bake_config.json"
+dfm_process = "cnc"
+emit_ecad = false
+
+[[parts]]
+id = "lower_shell"
+label = "Lower Shell"
+role = "shell_outer"
+layer = "chassis"
+shape = "rounded_box"
+pos = [0.0, "H * 0.35", 0.0]
+size = ["W", "H * 0.7", "D"]
+material_class = "anodized_metal"
+mesh_patterns = ["lower_shell"]
+
+[[joints]]
+id = "open_lid"
+kind = "hinge"
+part_ids = ["upper_lid"]
+pivot = [0.0, "H * 0.7", "-D * 0.5"]
+axis = [-1.0, 0.0, 0.0]
+range = [0.0, 100.0]
+motion_profile = "ping_pong"
+obstacles = ["lower_shell"]
+
+[[sequences]]
+id = "reveal"
+label = "Open Assembly"
+camera = "hero"
+duration_s = 3.2
+loop = true
+[[sequences.steps]]
+joint = "open_lid"
+start_s = 0.2
+duration_s = 1.2
+from = 0.0
+to = 100.0
+easing = "smooth"
+
+[[constraints]]
+kind = "grounded"
+part = "lower_shell"
+```
+
+## Companion / Baker Configs
+- `bluedraft.meta.json`: `{{"workspace":"live","taxonomy":["products","<category>"],"tags":["..."]}}` (required so Companion files the project under the right taxonomy folder)
+- `bake_config.json`: `{{"preset":"industrial_clean","resolution":2048,"group_mode":"layers","split_patterns":["*"],"ao_scope":"smart_layers","env_calibration":1.0,"part_styles":{{"lower_shell":{{"color":"#a4a095","metallic":0.78,"roughness":0.34,"finish":"bead_blasted"}},"upper_cap":{{"color":"#9b958c","metallic":0.88,"roughness":0.28,"finish":"brushed_horizontal"}}}},"decals":[{{"name":"logo","map":"decals/logo.png","target_part":"lower_shell","at":[0.0,0.012,0.013],"normal":[0,0,1],"up":[0,1,0],"size":[0.015,0.004,0.004],"preset":"laser_etch"}}]}}` (`finish`: `brushed_horizontal` | `brushed_vertical` | `brushed_radial` | `bead_blasted` | `soft_touch` | `machined_clean`; `bluedraft build` auto-maps `"resolution"` → `atlas_groups[].size`, and auto-fills `preset:"industrial_clean"` for clean products, `group_mode:"layers"`, `split_patterns:["*"]`, `isolated_ao_layers` from `[[joints]]`, `interior_layers` from `role="internal"`, `env_calibration:1.0`, and emissive/optic exclusions when omitted; decal coords/sizes are in glTF meters)
+- `review.json`:      `{{"clay":{{"model":"root_raw.glb","reference":"refs/concept_hero.jpg","question":"Does form match?","az":25,"el":18,"fov":38}}}}`
+- `production.json`:  `{{"poses":[{{"name":"open","clip":"seq_reveal","time":1.5,"expectChange":true}}],"include":["refs/concept_hero.jpg"],"edit":{{"W":66.0}}}}`
+
+## Sculta Kit (`bluedraft kit --out kit.sculta`, register in `[build].geometry_libraries`)
+All 137 helpers are unit-agnostic, centered at origin (+Y forward, +Z up), and CI-verified watertight (`WT=ok NM=0`):
+- Solids, Shells & Capsules (15): `bd_edge(w,d,h,r,n)`, `bd_rbox(w,d,h,r,ch,n)`, `bd_shell_box(w,d,h,wall,r,ch)`, `bd_shell_lower/upper(w,d,h,wall,r,ch,lip)`, `bd_pill(len,rad,h)`, `bd_pill_shell(len,rad,h,wall)`, `bd_oval(rx,ry,h)`, `bd_dome(r,h)`, `bd_capsule(r,h)`, `bd_ovoid(rx,ry,rz,taper)`, `bd_teardrop(r,h)`, `bd_lens(r,t)`
+- Living Anatomy — Humans & Animals (22): `bd_cranium(w,d,h,jaw_w,jaw_d)`, `bd_hair_cap(w,d,h,t)`, `bd_nose_bridge(w,d,h)`, `bd_brow_lip(w,d,h,curve)`, `bd_eye_globe(r,cornea)`, `bd_ear_cup(w,h,t,cup)`, `bd_hair_lock(w,t,len,wave,curl)`, `bd_neck(r_base,r_top,h,lean)`, `bd_torso(cw,cd,ww,wd,hw,hd,h)`, `bd_limb_seg(r_top,r_mid,r_bot,h,bulge_y)`, `bd_hand_palm(w,len,t)`, `bd_digit(r_base,r_tip,len,curl)`, `bd_paw_foot(w,len,h,arch)`, `bd_body_quad(chest_r,belly_r,rump_r,len,arch)`, `bd_snout(wb,hb,wt,ht,len)`, `bd_beak(w,h,len,hook)`, `bd_tail(rb,rt,len,lift,wave)`, `bd_horn(rb,rt,len,curve,twist)`, `bd_wing_blade(span,chord,t,sweep,camber)`, `bd_fish_tail(len,h,t)`, `bd_ball_joint(r,neck_r,neck_h)`, `bd_skirt_pleat(r_top,r_bot,h,folds,amp,t)`
+- Nature, Botany & Geology (12): `bd_blade(len,w,t,camber,droop)`, `bd_branch(rb,rt,len,bend,lean)`, `bd_branch_fork(rb,rt,len,spread)`, `bd_braid_trunk(r_strand,spread,h,turns)`, `bd_leaf_fan(len,w,t,count,spread,droop)`, `bd_flower_bloom(r,h,petals,cup,t)`, `bd_canopy_tuft(rx,ry,rz,lvl)`, `bd_mushroom(cap_r,cap_h,stem_r,stem_h)`, `bd_shell_spiral(r,h,turns)`, `bd_rock(w,d,h,skew)`, `bd_pebble(w,d,h,skew)`, `bd_crystal(r,h,tip_h,sides)`
+- Soft Goods, Textiles & Vessels (14): `bd_cushion(w,d,h,r,lvl)`, `bd_bolster(r,len)`, `bd_drape(w,h,t,folds,amp)`, `bd_seat_shell(w,d,h,t,lip)`, `bd_collar_cuff(r_out,r_in,h,flare)`, `bd_taper_cyl(r0,r1,h)`, `bd_taper_box(w0,d0,w1,d1,h)`, `bd_wedge(w,d,h)`, `bd_vessel(rb,rt,h,wall,floor_t)`, `bd_vessel_curved(rb,rm,rt,h,wall)`, `bd_bowl(r_top,h,wall,foot_r)`, `bd_bottle(rb,rn,hb,hn,wall)`, `bd_saucer(rb,rt,h,wall)`, `bd_bevel_panel(w,d,h,border,recess,ch)`
+- Structural, Architecture & Furniture (19): `bd_board_slab(w,d,t,r)`, `bd_channel_u/l/t/i(w,d,h,t)`, `bd_gusset(len,h,t)`, `bd_bracket_l(w,d,h,t)`, `bd_mount_tab(w,d,h,hole_r)`, `bd_rect_frame(w,d,h,band,ch)`, `bd_frame(x0,z0,x1,z1,cr,r)`, `bd_molding(len,d,h)`, `bd_stair_run(w,run,rise,n)`, `bd_spiral_stair(r_in,r_out,h,steps,turns)`, `bd_gable_roof(w,d,h)`, `bd_hip_roof(w,d,h,ridge)`, `bd_barrel_vault(w,d,h,t)`, `bd_column_turned(rb,rs,rc,h)`, `bd_splay_leg(rt,rb,h,lx,ly)`, `bd_mullion_frame(w,d,h,fw,nx,ny)`
+- Cutouts & Seals (9): `bd_recess_slot(len,rad,depth)`, `bd_arch_cut(w,h,d)`, `bd_gasket_rim(w,d,h,band,r)`, `bd_o_ring(maj_r,tube_r)`, `bd_counterbore(rt,rh,ht,hh)`, `bd_countersink(rt,r_top,ht,hc)`, `bd_keyhole_slot(rb,rs,span,h)`, `bd_dovetail_slot(wb,wt,d,h)`, `bd_port_housing(w,h,d,wall,r)`
+- Turned, Vehicles & Mechanical (19): `bd_boss(r,h,fillet)`, `bd_bush(r,bore,h,fillet)`, `bd_bevel_cyl(r,h,ch)`, `bd_collar(ro,ri,h,ch)`, `bd_flange_ring(rf,rh,rb,hf,ht)`, `bd_stepped_shaft(r0,h0,r1,h1)`, `bd_d_shaft(r,h,flat)`, `bd_knurl_ring(r,bore,h,teeth,depth)`, `bd_dial(r,h,teeth,depth,ch)`, `bd_hinge_knuckle(w,r,pin_r)`, `bd_clevis(w,d,h,gap,pin_r)`, `bd_hex_nut(flats,h,bore)`, `bd_hex_bolt(flats,hh,sr,sh)`, `bd_socket_bolt(hr,hh,sr,sh)`, `bd_wheel_tire(ro,rr,w)`, `bd_pulley(ro,rg,rb,w)`, `bd_spring_coil(cr,wr,h,turns)`, `bd_piston_strut(rc,rr,hc,hr)`, `bd_star_prism(ro,ri,h,pts)`
+- Vents, Grilles & Fins (7): `bd_fin_array(w,d,h,base_h,n,fin_t)`, `bd_louver_panel(w,d,h,fw,n,angle)`, `bd_slot_grille(len,rad,depth,n,pitch)`, `bd_dot_grille(rad,depth,nx,ny,px,py)`, `bd_hex_grille(r_cell,depth,nx,ny,pitch)`, `bd_rib_strip(w,d,h,base_t,n,rib_w)`, `bd_wire_run(w,h,pitch,gauge,angle,length)`
+- Tubes, Handles & Links (8): `bd_span(x0,z0,x1,z1,r)`, `bd_elbow_90(bend_r,tube_r)`, `bd_arch_tube(span,rise,tube_r)`, `bd_u_handle(span,reach,tube_r)`, `bd_s_pipe(dx,dz,tube_r)`, `bd_ergo_grip(rx,ry,len,curve)`, `bd_chain_link(len,w,wire_r)`, `bd_ring_row(x0,z0,x1,z1,n,r,gauge)`
+- Patterns & PBR Finishes (12): `bd_bolt_circle(r,h,pitch,n,z)`, `bd_radial_array(s,r,n,z)`, `bd_grid_xy(s,nx,ny,px,py)`, `bd_stack(s,x,y,z,n,dz)`, `bd_pair(s,x0,x1,y,z)`, `bd_finish(s,g,id,(r,g,b),m,rough)`, `bd_spun(s,g,id,(r,g,b),m,rough)`, `bd_lit(s,g,id,(r,g,b),m,rough,(er,eg,eb))`, `bd_glass(s,g,id,(r,g,b),rough,trans,ior)`, `bd_organic(s,g,id,(r,g,b),rough,ao)`, `bd_translucent(s,g,id,(r,g,b),alpha,rough)`, `bd_faceted(s,g,id,(r,g,b),m,rough)` (colors are 0..1 RGB tuples)
+- Sculta syntax & binding: put `units("mm")` at line 1; bind scalars via `_W = 64.0 # @bluedraft W`; use `intersect(b)` (not `inter`), `def f(x) = expr` (single-line); prefix local helpers with `_tmp` — every non-`_` top-level binding exports automatically in `--scene` (no `scene(...)` call)
+
+## Mandatory Live Creation & Fast Loop Commands
+1. Bootstrap in 1 call BEFORE ref gen or authoring: `bluedraft init <dir> --name "<title>" --taxonomy products/<cat> --json` (creates dirs, `bluedraft.meta.json`, `kit.sculta`, emits Companion Stage 1 `concept` `running`)
+2. 1-call Stage 1 concept sheet: generate ONE 2x2 quad sheet (`Hero 3/4 | Front` top, `Right Side | Back` bottom on flat studio backdrop) and run `bluedraft refs split sheet.jpg --out refs --json` (auto-detects `2x2` or `1x3`, keeps multi-element panels grouped, emits `refs/{{hero,front,side,back}}.jpg` + cross-view `W/H/D` ratios; pass `--extract-elements <panel>` to isolate kit sub-parts)
+3. `bluedraft check root.bp.toml --skip-bake --strict --sync-proxies --sheet checks/clay_sheet.png --json`  (auto-syncs literal sub-part proxies, updates Companion Stage 3 geometry + diffs + composite sheet)
+4. `bluedraft check root.bp.toml --strict --sync-proxies --produce --sheet checks/check_sheet.png --json`  (full bake + verify-geo/tex + diffs + sheet + auto-chains `bluedraft-companion produce` archive, variant edit, Metal renders & Chrome WebGPU check)
+"##,
+        env!("CARGO_PKG_VERSION")
+    )
+}
+
+/// Metadata summary for a starter blueprint archetype template.
+#[derive(Debug, Clone, Serialize)]
+pub struct BlueprintTemplateInfo {
+    pub id: &'static str,
+    pub category: &'static str,
+    pub units: &'static str,
+    pub description: &'static str,
+    pub features: &'static [&'static str],
+}
+
+/// List all built-in blueprint archetype templates for progressive AI discovery.
+pub fn list_blueprint_templates() -> Vec<BlueprintTemplateInfo> {
+    vec![
+        BlueprintTemplateInfo {
+            id: "enclosure",
+            category: "product",
+            units: "mm",
+            description: "Grounded CNC/molded electronics enclosure with interior PCB, USB-C port, and layout block.",
+            features: &["envelope", "vars", "ports", "layout", "constraints.grounded", "constraints.inside"],
+        },
+        BlueprintTemplateInfo {
+            id: "hinged_case",
+            category: "product",
+            units: "mm",
+            description: "Clamshell charging/storage case with hinged lid, interior bay item, sweep_clear, and reveal sequence.",
+            features: &["joints.hinge", "sequences", "constraints.sweep_clear", "constraints.grounded"],
+        },
+        BlueprintTemplateInfo {
+            id: "instrument",
+            category: "product",
+            units: "mm",
+            description: "Precision desk instrument with rotary dial, press button, optic lens, and [sim] reactive state.",
+            features: &["joints.spin", "joints.slide", "optics", "sim", "sequences"],
+        },
+        BlueprintTemplateInfo {
+            id: "furniture",
+            category: "furniture",
+            units: "cm",
+            description: "Grounded furniture assembly in cm units with tabletop, support legs, and stable_com check.",
+            features: &["units.cm", "constraints.grounded", "constraints.stable_com"],
+        },
+        BlueprintTemplateInfo {
+            id: "architecture",
+            category: "building",
+            units: "m",
+            description: "Multi-meter architectural room/courtyard shell with sunlit lighting preset and hinged doorway.",
+            features: &["units.m", "lighting", "joints.hinge", "constraints.grounded"],
+        },
+    ]
+}
+
+fn strip_template_comments(src: &str) -> String {
+    let mut out = String::new();
+    let mut prev_blank = false;
+    for line in src.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed.is_empty() {
+            if !prev_blank && !out.is_empty() {
+                out.push('\n');
+                prev_blank = true;
+            }
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+        prev_blank = false;
+    }
+    out
+}
+
+/// Emit a strictly valid, solver-verified starter `.bp.toml` template for `archetype`.
+/// When `minimal` is true, strips explanatory comments for ultra-compact AI token efficiency.
+pub fn blueprint_template(archetype: &str, minimal: bool) -> anyhow::Result<String> {
+    let raw = match archetype.to_ascii_lowercase().as_str() {
+        "enclosure" | "box" | "device" => r##"# BlueDraft Template: Electronics Enclosure (mm)
+[meta]
+name = "Enclosure Assembly"
+category = "product"
+units = "mm"
+
+[envelope]
+width = "W"
+height = "H"
+depth = "D"
+
+[vars]
+W = 80.0
+H = 28.0
+D = 52.0
+wall = 2.0
+
+[build]
+root_sculta = "root.sculta"
+geometry_libraries = ["kit.sculta"]
+bake_config = "bake_config.json"
+dfm_process = "cnc"
+emit_ecad = false
+
+[[ports]]
+id = "usbc"
+standard = "usb_c"
+face = "back"
+pos = [0.0, "H * 0.45", "-D * 0.5"]
+
+[[parts]]
+id = "lower_shell"
+label = "Main Enclosure"
+role = "shell_outer"
+layer = "chassis"
+shape = "rounded_box"
+pos = [0.0, "H * 0.5", 0.0]
+size = ["W", "H", "D"]
+material_class = "anodized_metal"
+mesh_patterns = ["lower_shell"]
+
+[[parts]]
+id = "main_pcb"
+label = "Main PCB"
+role = "internal"
+layer = "electronics"
+shape = "box"
+pos = [0.0, "H * 0.45", 0.0]
+size = ["W - wall * 4.0", 2.0, "D - wall * 4.0"]
+material_class = "pcb_fr4"
+mesh_patterns = ["main_pcb"]
+
+[[constraints]]
+kind = "grounded"
+part = "lower_shell"
+
+[[constraints]]
+kind = "inside"
+part = "main_pcb"
+container = "lower_shell"
+margin = 1.5
+"##,
+        "hinged_case" | "clamshell" | "case" => r##"# BlueDraft Template: Hinged Clamshell Case (mm)
+[meta]
+name = "Hinged Case"
+category = "product"
+units = "mm"
+
+[envelope]
+width = "W"
+height = "H"
+depth = "D"
+
+[vars]
+W = 64.0
+H = 48.0
+D = 26.0
+split_y = 32.0
+
+[build]
+root_sculta = "root.sculta"
+geometry_libraries = ["kit.sculta"]
+bake_config = "bake_config.json"
+dfm_process = "mold"
+emit_ecad = false
+
+[[parts]]
+id = "lower_shell"
+label = "Lower Base"
+role = "shell_outer"
+layer = "chassis"
+shape = "rounded_box"
+pos = [0.0, "split_y * 0.5", 0.0]
+size = ["W", "split_y", "D"]
+material_class = "matte_polymer"
+mesh_patterns = ["lower_shell"]
+
+[[parts]]
+id = "upper_lid"
+label = "Hinged Lid"
+role = "shell_lid"
+layer = "lid"
+shape = "rounded_box"
+pos = [0.0, "split_y + (H - split_y) * 0.5", 0.0]
+size = ["W", "H - split_y", "D"]
+material_class = "matte_polymer"
+mesh_patterns = ["upper_lid"]
+
+[[parts]]
+id = "insert_unit"
+label = "Removable Unit"
+role = "removable"
+layer = "interior"
+shape = "capsule"
+pos = [0.0, "split_y * 0.55", 0.0]
+size = [16.0, 22.0, 14.0]
+material_class = "glossy_polymer"
+mesh_patterns = ["insert_unit"]
+
+[[joints]]
+id = "lid_open"
+kind = "hinge"
+part_ids = ["upper_lid"]
+pivot = [0.0, "split_y", "-D * 0.5"]
+axis = [-1.0, 0.0, 0.0]
+range = [0.0, 100.0]
+motion_profile = "ping_pong"
+obstacles = ["lower_shell"]
+
+[[joints]]
+id = "unit_lift"
+kind = "slide"
+part_ids = ["insert_unit"]
+pivot = [0.0, "split_y * 0.55", 0.0]
+axis = [0.0, 1.0, 0.0]
+range = [0.0, 24.0]
+motion_profile = "ping_pong"
+
+[[sequences]]
+id = "open_reveal"
+label = "Open & Reveal"
+camera = "hero"
+duration_s = 3.2
+loop = true
+
+[[sequences.steps]]
+joint = "lid_open"
+start_s = 0.2
+duration_s = 1.0
+from = 0.0
+to = 100.0
+easing = "smooth"
+
+[[sequences.steps]]
+joint = "unit_lift"
+start_s = 1.1
+duration_s = 0.9
+from = 0.0
+to = 24.0
+easing = "smooth"
+
+[[constraints]]
+kind = "grounded"
+part = "lower_shell"
+
+[[constraints]]
+kind = "inside"
+part = "insert_unit"
+container = "lower_shell"
+margin = 1.0
+"##,
+        "instrument" | "clock" | "dac" | "meter" => r##"# BlueDraft Template: Precision Desk Instrument (mm)
+[meta]
+name = "Desk Instrument"
+category = "product"
+units = "mm"
+
+[envelope]
+width = "W"
+height = "H"
+depth = "D"
+
+[vars]
+W = 92.0
+H = 74.0
+D = 32.0
+
+[build]
+root_sculta = "root.sculta"
+geometry_libraries = ["kit.sculta"]
+bake_config = "bake_config.json"
+dfm_process = "cnc"
+emit_ecad = false
+
+[[parts]]
+id = "chassis"
+label = "Machined Chassis"
+role = "shell_outer"
+layer = "chassis"
+shape = "rounded_box"
+pos = [0.0, "H * 0.5", 0.0]
+size = ["W", "H", "D"]
+material_class = "anodized_metal"
+mesh_patterns = ["chassis"]
+
+[[parts]]
+id = "front_lens"
+label = "Display Glass"
+role = "optics"
+layer = "front"
+shape = "box"
+pos = [0.0, "H * 0.58", "D * 0.5 + 0.6"]
+size = ["W * 0.72", "H * 0.52", 1.2]
+material_class = "glass_optic"
+mesh_patterns = ["front_lens"]
+
+[[parts]]
+id = "rotary_dial"
+label = "Rotary Control Dial"
+role = "shell_outer"
+layer = "controls"
+shape = "cylinder"
+pos = ["W * 0.5 + 4.0", "H * 0.5", 0.0]
+size = [8.0, 18.0, 18.0]
+material_class = "brushed_steel"
+mesh_patterns = ["rotary_dial"]
+
+[[parts]]
+id = "top_button"
+label = "Top Action Button"
+role = "shell_outer"
+layer = "controls"
+shape = "rounded_box"
+pos = [0.0, "H + 2.5", 0.0]
+size = [26.0, 5.0, 12.0]
+material_class = "matte_polymer"
+mesh_patterns = ["top_button"]
+
+[[joints]]
+id = "dial_spin"
+kind = "spin"
+part_ids = ["rotary_dial"]
+pivot = ["W * 0.5 + 4.0", "H * 0.5", 0.0]
+axis = [1.0, 0.0, 0.0]
+range = [0.0, 360.0]
+motion_profile = "continuous"
+
+[[joints]]
+id = "button_press"
+kind = "slide"
+part_ids = ["top_button"]
+pivot = [0.0, "H + 2.5", 0.0]
+axis = [0.0, -1.0, 0.0]
+range = [0.0, 2.2]
+motion_profile = "momentary"
+
+[[sequences]]
+id = "operate"
+label = "Operate Controls"
+camera = "hero"
+duration_s = 3.0
+loop = true
+
+[[sequences.steps]]
+joint = "dial_spin"
+start_s = 0.2
+duration_s = 1.4
+from = 0.0
+to = 180.0
+easing = "smooth"
+
+[[sequences.steps]]
+joint = "button_press"
+start_s = 1.7
+duration_s = 0.4
+from = 0.0
+to = 2.2
+easing = "snap"
+
+[sim]
+[[sim.vars]]
+id = "level"
+kind = "number"
+initial = 0.5
+
+[[constraints]]
+kind = "grounded"
+part = "chassis"
+"##,
+        "furniture" | "table" | "chair" => r##"# BlueDraft Template: Grounded Furniture Assembly (cm)
+[meta]
+name = "Studio Table"
+category = "furniture"
+units = "cm"
+
+[envelope]
+width = "W"
+height = "H"
+depth = "D"
+
+[vars]
+W = 120.0
+H = 74.0
+D = 68.0
+top_t = 3.6
+leg_w = 5.0
+
+[build]
+root_sculta = "root.sculta"
+geometry_libraries = ["kit.sculta"]
+bake_config = "bake_config.json"
+emit_ecad = false
+
+[[parts]]
+id = "tabletop"
+label = "Timber Top"
+role = "structure"
+layer = "top"
+shape = "rounded_box"
+pos = [0.0, "H - top_t * 0.5", 0.0]
+size = ["W", "top_t", "D"]
+material_class = "matte_polymer"
+mesh_patterns = ["tabletop"]
+
+[[parts]]
+id = "leg_fl"
+label = "Front-Left Leg"
+role = "structure"
+layer = "legs"
+shape = "box"
+pos = ["-W * 0.42", "(H - top_t) * 0.5", "D * 0.40"]
+size = ["leg_w", "H - top_t", "leg_w"]
+material_class = "brushed_steel"
+mesh_patterns = ["leg_fl"]
+
+[[parts]]
+id = "leg_fr"
+label = "Front-Right Leg"
+role = "structure"
+layer = "legs"
+shape = "box"
+pos = ["W * 0.42", "(H - top_t) * 0.5", "D * 0.40"]
+size = ["leg_w", "H - top_t", "leg_w"]
+material_class = "brushed_steel"
+mesh_patterns = ["leg_fr"]
+
+[[parts]]
+id = "leg_bl"
+label = "Back-Left Leg"
+role = "structure"
+layer = "legs"
+shape = "box"
+pos = ["-W * 0.42", "(H - top_t) * 0.5", "-D * 0.40"]
+size = ["leg_w", "H - top_t", "leg_w"]
+material_class = "brushed_steel"
+mesh_patterns = ["leg_bl"]
+
+[[parts]]
+id = "leg_br"
+label = "Back-Right Leg"
+role = "structure"
+layer = "legs"
+shape = "box"
+pos = ["W * 0.42", "(H - top_t) * 0.5", "-D * 0.40"]
+size = ["leg_w", "H - top_t", "leg_w"]
+material_class = "brushed_steel"
+mesh_patterns = ["leg_br"]
+
+[[constraints]]
+kind = "grounded"
+part = "leg_fl"
+
+[[constraints]]
+kind = "grounded"
+part = "leg_fr"
+
+[[constraints]]
+kind = "grounded"
+part = "leg_bl"
+
+[[constraints]]
+kind = "grounded"
+part = "leg_br"
+"##,
+        "architecture" | "room" | "courtyard" | "building" => r##"# BlueDraft Template: Architectural Room / Courtyard Shell (m)
+[meta]
+name = "Courtyard Pavilion"
+category = "building"
+units = "m"
+
+[envelope]
+width = "W"
+height = "H"
+depth = "D"
+
+[vars]
+W = 6.0
+H = 3.2
+D = 5.0
+wall_t = 0.24
+
+[lighting]
+preset = "editorial_sunlit"
+tone_mapping = "agx"
+
+[build]
+root_sculta = "root.sculta"
+geometry_libraries = ["kit.sculta"]
+bake_config = "bake_config.json"
+emit_ecad = false
+
+[[parts]]
+id = "floor_slab"
+label = "Stone Floor Slab"
+role = "structure"
+layer = "shell"
+shape = "box"
+pos = [0.0, 0.1, 0.0]
+size = ["W", 0.2, "D"]
+material_class = "concrete_stone"
+mesh_patterns = ["floor_slab"]
+
+[[parts]]
+id = "back_wall"
+label = "Back Plaster Wall"
+role = "structure"
+layer = "shell"
+shape = "box"
+pos = [0.0, "H * 0.5 + 0.1", "-D * 0.5 + wall_t * 0.5"]
+size = ["W", "H - 0.2", "wall_t"]
+material_class = "concrete_stone"
+mesh_patterns = ["back_wall"]
+
+[[parts]]
+id = "entry_door"
+label = "Hinged Timber Door"
+role = "shell_lid"
+layer = "door"
+shape = "box"
+pos = [0.0, 1.25, "D * 0.5 - 0.1"]
+size = [1.0, 2.1, 0.06]
+material_class = "matte_polymer"
+mesh_patterns = ["entry_door"]
+
+[[joints]]
+id = "door_swing"
+kind = "hinge"
+part_ids = ["entry_door"]
+pivot = [-0.5, 1.25, "D * 0.5 - 0.1"]
+axis = [0.0, 1.0, 0.0]
+range = [0.0, 95.0]
+motion_profile = "ping_pong"
+
+[[sequences]]
+id = "enter"
+label = "Open Doorway"
+camera = "hero"
+duration_s = 3.0
+loop = true
+
+[[sequences.steps]]
+joint = "door_swing"
+start_s = 0.3
+duration_s = 1.4
+from = 0.0
+to = 95.0
+easing = "smooth"
+
+[[constraints]]
+kind = "grounded"
+part = "floor_slab"
+"##,
+        other => {
+            let names: Vec<&str> = list_blueprint_templates().iter().map(|t| t.id).collect();
+            anyhow::bail!(
+                "unknown blueprint template '{other}' (available: {})",
+                names.join(", ")
+            );
+        }
+    };
+    Ok(if minimal {
+        strip_template_comments(raw)
+    } else {
+        raw.to_string()
+    })
+}
+
+fn lookup_dot_path<'a>(root: &'a serde_json::Value, path: &str) -> Option<&'a serde_json::Value> {
+    let mut cur = root;
+    for seg in path.split('.').filter(|s| !s.is_empty()) {
+        cur = cur.get(seg)?;
+    }
+    Some(cur)
+}
+
+fn search_json_recursive(
+    val: &serde_json::Value,
+    prefix: &str,
+    needle: &str,
+    out: &mut Vec<serde_json::Value>,
+) {
+    match val {
+        serde_json::Value::Object(map) => {
+            for (k, v) in map {
+                let p = if prefix.is_empty() {
+                    k.clone()
+                } else {
+                    format!("{prefix}.{k}")
+                };
+                if k.to_ascii_lowercase().contains(needle) {
+                    out.push(serde_json::json!({ "path": p, "value": v }));
+                } else {
+                    search_json_recursive(v, &p, needle, out);
+                }
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            let mut matched = false;
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    if s.to_ascii_lowercase().contains(needle) {
+                        matched = true;
+                        break;
+                    }
+                }
+            }
+            if matched {
+                out.push(serde_json::json!({ "path": prefix, "value": val }));
+            } else {
+                for (i, item) in arr.iter().enumerate() {
+                    if item.is_object() || item.is_array() {
+                        search_json_recursive(item, &format!("{prefix}[{i}]"), needle, out);
+                    }
+                }
+            }
+        }
+        serde_json::Value::String(s) => {
+            if s.to_ascii_lowercase().contains(needle) {
+                out.push(serde_json::json!({ "path": prefix, "value": val }));
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Progressive token-efficient schema discovery:
+/// - `list_sections`: returns only top-level section names and template IDs
+/// - `fields`: dot-path projections (e.g. `["enums.joint_kind", "constraint_fields.grounded"]`)
+/// - `search`: case-insensitive substring search across all schema entries and templates
+pub fn schema_reference_filtered(
+    fields: &[String],
+    search: Option<&str>,
+    list_sections: bool,
+) -> serde_json::Value {
+    let mut full = schema_reference_json();
+    if let Some(obj) = full.as_object_mut() {
+        obj.insert(
+            "templates".to_string(),
+            serde_json::to_value(list_blueprint_templates()).unwrap_or(serde_json::Value::Null),
+        );
+    }
+    if list_sections {
+        let sections: Vec<String> = full
+            .as_object()
+            .map(|m| m.keys().filter(|k| k.as_str() != "version").cloned().collect())
+            .unwrap_or_default();
+        let template_ids: Vec<&str> = list_blueprint_templates().iter().map(|t| t.id).collect();
+        return serde_json::json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "sections": sections,
+            "templates": template_ids,
+            "hint": "Use `--fields enums.joint_kind,constraint_fields` or `--search hinge`, or `bluedraft template <id> --minimal`."
+        });
+    }
+    if let Some(q) = search.map(str::trim).filter(|s| !s.is_empty()) {
+        let needle = q.to_ascii_lowercase();
+        let mut matches = Vec::new();
+        search_json_recursive(&full, "", &needle, &mut matches);
+        return serde_json::json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "query": q,
+            "match_count": matches.len(),
+            "matches": matches,
+        });
+    }
+    if !fields.is_empty() {
+        let mut picked = serde_json::Map::new();
+        let mut missing = Vec::new();
+        for f in fields {
+            let trimmed = f.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some(v) = lookup_dot_path(&full, trimmed) {
+                picked.insert(trimmed.to_string(), v.clone());
+            } else {
+                missing.push(trimmed.to_string());
+            }
+        }
+        let mut res = serde_json::Map::new();
+        res.insert("version".into(), serde_json::json!(env!("CARGO_PKG_VERSION")));
+        res.insert("fields".into(), serde_json::Value::Object(picked));
+        if !missing.is_empty() {
+            res.insert("unknown_fields".into(), serde_json::json!(missing));
+        }
+        return serde_json::Value::Object(res);
+    }
+    full
+}
+
+/// Parse a BlueDraft `.bp.toml` string and append actionable schema hints on error
+/// so authoring mistakes resolve in 1 turn without grepping source files.
+pub fn parse_blueprint_toml(raw: &str) -> anyhow::Result<BlueprintSpec> {
+    match toml::from_str::<BlueprintSpec>(raw) {
+        Ok(spec) => Ok(spec),
+        Err(err) => {
+            let msg = err.to_string();
+            let mut hints: Vec<&'static str> = Vec::new();
+            if msg.contains("unknown field `position`") || msg.contains("missing field `pos`") {
+                hints.push("Use `pos = [x, y, z]` on every `[[parts]]` entry (not `position`).");
+            }
+            if msg.contains("unknown field `end_s`") || msg.contains("missing field `duration_s`") {
+                hints.push("Use `start_s` and `duration_s` inside `[[sequences.steps]]` (not `end_s`).");
+            }
+            if msg.contains("missing field `kind`") {
+                hints.push("`[[constraints]]` requires `kind = \"grounded\" | \"inside\" | \"clear\" | \"embed\" | \"sweep_clear\" | \"stable_com\" | \"port_align\" | \"peg_socket\" | \"seat_face\"`, and `[[joints]]` requires `kind = \"hinge\" | \"slide\" | \"pop_pivot\" | \"spin\" | \"screw\" | \"oscillate\" | \"bayonet\"`.");
+            }
+            if msg.contains("clearance_basis") || msg.contains("ClearanceBasis") {
+                hints.push("`peg_socket` requires explicit `clearance_basis = \"radial\" | \"diametral\"` (never silently inferred).");
+            }
+            if msg.contains("fit_class") || msg.contains("FitClass") || msg.contains("snap") {
+                hints.push("Valid `fit_class` values: clearance | location | press (elastic snap-tab certification is deferred).");
+            }
+            if msg.contains("unknown field") && (msg.contains("peg_socket") || msg.contains("seat_face") || msg.contains("PegSocket") || msg.contains("SeatFace")) {
+                hints.push("Check `peg_socket` / `seat_face` field names via `bluedraft schema --fields constraint_fields.peg_socket,constraint_fields.seat_face`.");
+            }
+            if msg.contains("PartRole") || msg.contains("role") {
+                hints.push("Valid `role` values: shell_outer | shell_lid | internal | removable | non_manufactured | fastener | port_hardware | optics | structure.");
+            }
+            if msg.contains("MotionProfile") || msg.contains("motion_profile") {
+                hints.push("Valid `motion_profile` values: ping_pong | momentary | continuous | ratchet_step | flyback.");
+            }
+            if msg.contains("MaterialClass") || msg.contains("material_class") {
+                hints.push("Valid `material_class` values: matte_polymer | glossy_polymer | anodized_metal | brushed_steel | dark_rubber | pcb_fr4 | battery_cell | copper_gold | glass_optic | emissive_led | team_paint | concrete_stone.");
+            }
+            if msg.contains("JointKind") {
+                hints.push("Valid `[[joints]]` `kind` values: hinge | slide | pop_pivot | spin | screw | oscillate | bayonet.");
+            }
+            if msg.contains("PartShape") {
+                hints.push("Valid `shape` values: box | rounded_box | cylinder | capsule | sphere.");
+            }
+            if msg.contains("SequenceEasing") || msg.contains("easing") {
+                hints.push("Valid `easing` values: smooth | linear | snap | spring | pulse.");
+            }
+            if msg.contains("Units") {
+                hints.push("Valid `units` values: mm | cm | m.");
+            }
+            let hint_block = if hints.is_empty() {
+                "\nHint: run `bluedraft schema --compact` for the 1-page canonical TOML cheat sheet."
+                    .to_string()
+            } else {
+                format!(
+                    "\nActionable fix hints:\n  - {}\n  - Run `bluedraft schema --compact` for the full 1-page cheat sheet.",
+                    hints.join("\n  - ")
+                )
+            };
+            Err(anyhow::anyhow!("{msg}{hint_block}"))
+        }
+    }
+}
+
+#[cfg(test)]
+mod schema_compact_tests {
+    use super::*;
+
+    #[test]
+    fn compact_schema_skeleton_parses_cleanly() {
+        let text = schema_reference_compact();
+        let start = text.find("```toml\n").expect("toml fence") + "```toml\n".len();
+        let end = text[start..].find("\n```").expect("closing fence") + start;
+        let toml_snippet = &text[start..end];
+        let spec = parse_blueprint_toml(toml_snippet).expect("compact skeleton must parse");
+        assert_eq!(spec.meta.name, "My Assembly");
+        assert_eq!(spec.parts.len(), 1);
+        assert_eq!(spec.joints.len(), 1);
+        assert_eq!(spec.sequences.len(), 1);
+        assert_eq!(spec.constraints.len(), 1);
+    }
+
+    #[test]
+    fn parse_blueprint_toml_emits_actionable_hints() {
+        let bad_motion = r#"
+[meta]
+name = "Bad"
+[[joints]]
+id = "j1"
+kind = "hinge"
+part_ids = ["a"]
+pivot = [0, 0, 0]
+axis = [1, 0, 0]
+range = [0, 90]
+motion_profile = "ease_in_out"
+"#;
+        let err = parse_blueprint_toml(bad_motion).unwrap_err().to_string();
+        assert!(err.contains("ping_pong | momentary"), "got: {err}");
+
+        let bad_constraint = r#"
+[meta]
+name = "Bad"
+[[constraints]]
+part = "lower_shell"
+"#;
+        let err = parse_blueprint_toml(bad_constraint).unwrap_err().to_string();
+        assert!(err.contains("kind = \"grounded\""), "got: {err}");
+    }
+
+    #[test]
+    fn sequence_t_start_t_end_aliases_and_sim_float_alias_solve() {
+        let toml = r#"
+[meta]
+name = "Articulated Test"
+units = "mm"
+[vars]
+tilt_lo = -14.0
+tilt_hi = 18.0
+[[parts]]
+id = "base"
+shape = "cylinder"
+pos = [0, 5, 0]
+size = [60, 10, 60]
+[[parts]]
+id = "arm"
+shape = "box"
+pos = [0, 35, 0]
+size = [10, 50, 10]
+[[joints]]
+id = "arm_tilt"
+kind = "hinge"
+part_ids = ["arm"]
+pivot = [0, 10, 0]
+axis = [0, 0, 1]
+range = ["tilt_lo", "tilt_hi"]
+[[sequences]]
+id = "demo"
+label = "Demo"
+duration_s = 3.0
+[[sequences.steps]]
+joint = "arm_tilt"
+t_start = 0.5
+t_end = 1.75
+from = 0.0
+to = "tilt_hi"
+[sim]
+[[sim.vars]]
+id = "countdown_s"
+kind = "float"
+initial = 60.0
+"#;
+        let spec = parse_blueprint_toml(toml).expect("parse aliases");
+        assert_eq!(spec.sim.as_ref().unwrap().vars[0].kind, SimVarKind::Number);
+        let solved = crate::solve::solve_blueprint(&spec).expect("solve");
+        let step = &solved.sequences[0].steps[0];
+        assert!((step.start_s - 0.5).abs() < 1e-6);
+        assert!((step.duration_s - 1.25).abs() < 1e-6);
+        assert!((solved.joints[0].range[0] - (-14.0)).abs() < 1e-6);
+        assert!((solved.joints[0].range[1] - 18.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn all_builtin_blueprint_templates_parse_and_solve_cleanly() {
+        let list = list_blueprint_templates();
+        assert!(list.len() >= 5);
+        for info in &list {
+            for minimal in [false, true] {
+                let raw = blueprint_template(info.id, minimal).expect("template exists");
+                if minimal {
+                    assert!(
+                        !raw.lines().any(|l| l.trim_start().starts_with('#')),
+                        "minimal template {} should strip comments",
+                        info.id
+                    );
+                }
+                let spec = parse_blueprint_toml(&raw)
+                    .unwrap_or_else(|e| panic!("template {} (minimal={minimal}) failed parse: {e}", info.id));
+                let solved = crate::solve::solve_blueprint(&spec)
+                    .unwrap_or_else(|e| panic!("template {} (minimal={minimal}) failed solve: {e}", info.id));
+                assert!(
+                    !solved.parts.is_empty(),
+                    "template {} should contain solved parts",
+                    info.id
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn filtered_schema_supports_list_fields_and_search() {
+        let listed = schema_reference_filtered(&[], None, true);
+        let secs = listed["sections"].as_array().expect("sections array");
+        assert!(secs.iter().any(|v| v == "enums"));
+        assert!(secs.iter().any(|v| v == "templates"));
+
+        let scoped = schema_reference_filtered(&["enums.joint_kind".into(), "constraint_fields.grounded".into()], None, false);
+        assert!(scoped["fields"]["enums.joint_kind"].is_array());
+        assert!(scoped["fields"]["constraint_fields.grounded"].is_array());
+
+        let found = schema_reference_filtered(&[], Some("hinge"), false);
+        assert!(found["match_count"].as_u64().unwrap_or(0) >= 1);
+    }
 }

@@ -14,7 +14,7 @@ pub fn compiler_id() -> Option<String> {
 }
 
 pub fn entry(root: &Path, compiler: &str, source: &str) -> PathBuf {
-    let key = sha256_hex(format!("sculta:strict:scene:v1:{compiler}:{source}").as_bytes());
+    let key = sha256_hex(format!("sculta:strict:scene:v2:{compiler}:{source}").as_bytes());
     root.join(format!("{key}.bdmesh"))
 }
 
@@ -22,9 +22,10 @@ pub fn restore(entry: &Path, output: &Path) -> bool {
     let Ok(bytes) = fs::read(entry) else {
         return false;
     };
+    // Bind bytes to their requested compiler/source key as well as the GLB.
     if bytes.len() < 84
         || &bytes[64..68] != b"glTF"
-        || sha256_hex(&bytes[64..]).as_bytes() != &bytes[..64]
+        || checksum(entry, &bytes[64..]).as_bytes() != &bytes[..64]
     {
         return false;
     }
@@ -34,7 +35,12 @@ pub fn restore(entry: &Path, output: &Path) -> bool {
 pub fn store(entry: &Path, output: &Path) -> io::Result<()> {
     let data = fs::read(output)?;
     fs::create_dir_all(entry.parent().unwrap())?;
-    write_file(entry, sha256_hex(&data).as_bytes(), &data)
+    write_file(entry, checksum(entry, &data).as_bytes(), &data)
+}
+
+fn checksum(entry: &Path, data: &[u8]) -> String {
+    let key = entry.file_name().unwrap_or_default().to_string_lossy();
+    sha256_hex(format!("{key}:{}", sha256_hex(data)).as_bytes())
 }
 
 fn write_file(path: &Path, header: &[u8], data: &[u8]) -> io::Result<()> {

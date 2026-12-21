@@ -54,7 +54,7 @@ impl Builder {
         let r = dims.iter().fold(edge, |v, &d| v.min(0.42 * d));
         self.add(material, "box", &dims, at, r, "");
     }
-    fn carriage(&mut self, a: &Assembly) {
+    fn carriage(&mut self, a: &Assembly, u_scale: f64) {
         let (l, w) = (a.span, a.depth);
         self.layer("fixed".into());
         self.source = "spine";
@@ -66,8 +66,20 @@ impl Builder {
         );
         self.source = "sill";
         self.block("rim", [l - 0.1, 0.19, w * 0.99], [l / 2., 2.15, 0.], 0.048);
+        // Seat each carriage axle housing onto its spinning axle (`y = 1.0 + 0.164`) via a
+        // physical bearing saddle with ~0.6 mm radial running clearance (> 0.06 mm collide_eps,
+        // <= 2.0 mm support_tol) so the carriage is statically supported without rubbing.
+        let gap_u = (0.0006 / u_scale).clamp(0.002, 0.02);
+        let saddle_bot = 1.164 + gap_u;
+        let saddle_top = 1.32;
         for &x in &a.stations {
             self.block("shade", [0.69, 0.44, w * 0.46], [x, 1.45, 0.], 0.09);
+            self.block(
+                "shade",
+                [0.34, saddle_top - saddle_bot, w * 0.36],
+                [x, 0.5 * (saddle_top + saddle_bot), 0.],
+                0.02,
+            );
         }
         for run in a.stations.windows(2) {
             let d = run[1] - run[0] - 2.36;
@@ -492,8 +504,9 @@ pub(super) fn draft(a: &Assembly, width: Option<f64>) -> Result<Draft> {
     b.draft.palette = format!(
         r#"coat="{coat}", cover="{cover}", strap="metal:535953", shade="metal:414850", rim="metal:667068", trim="steel:949e9e", tread="rubber:21252a", rib="rubber:2b2e32", field="gloss:{field}", light="gloss:eee9d6", signal="gloss:{signal}""#
     );
-    b.carriage(a);
+    let u_scale = scale / a.span;
+    b.carriage(a, u_scale);
     b.regions(a);
-    b.supports(a, scale / a.span);
+    b.supports(a, u_scale);
     Ok(b.draft)
 }

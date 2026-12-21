@@ -1,0 +1,72 @@
+[meta]
+name = "Sliding tray with hidden reinforcing rib"
+units = "mm"
+
+[envelope]
+width = 110
+height = 30
+depth = 116
+
+[vars]
+rib_h = 17
+rib_w = 8
+
+[[parts]]
+id = "plinth"
+role = "structure"
+pos = [0,2,0]
+size = [110,4,116]
+material_class = "matte_polymer"
+density_g_cm3 = 1.1
+fill_factor = 1.0
+
+[[parts]]
+id = "rib"
+role = "structure"
+pos = [23,"4 + rib_h / 2",0]
+size = ["rib_w","rib_h",8]
+material_class = "matte_polymer"
+density_g_cm3 = 1.1
+fill_factor = 1.0
+
+[[parts]]
+id = "tray"
+role = "removable"
+pos = [0,20,-35]
+size = [96,6,38]
+material_class = "matte_polymer"
+density_g_cm3 = 1.1
+fill_factor = 1.0
+
+[[joints]]
+id = "travel"
+kind = "slide"
+part_ids = ["tray"]
+axis = [0,0,1]
+pivot = [0,20,-35]
+obstacles = ["rib","plinth"]
+range = [0,70]
+min_clearance = 0.4
+
+[[constraints]]
+kind = "sweep_clear"
+joint = "travel"
+steps = 140
+min_gap = 0.4
+[[parts]]
+id = "guide_l"
+role = "structure"
+pos = [-44,10.5,0]
+size = [6,13,116]
+material_class = "dark_rubber"
+density_g_cm3 = 1.2
+fill_factor = 1.0
+
+[[parts]]
+id = "guide_r"
+role = "structure"
+pos = [44,10.5,0]
+size = [6,13,116]
+material_class = "dark_rubber"
+density_g_cm3 = 1.2
+fill_factor = 1.0

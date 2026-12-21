@@ -441,6 +441,80 @@ pub fn analyze_missing_pieces(
         });
     }
 
+    if let Some(s) = spec {
+        if !s.sketches.is_empty() {
+            let mut numeric_vars = std::collections::BTreeMap::new();
+            for (k, v) in &s.vars {
+                match v {
+                    crate::schema::VarInput::Number(val) => {
+                        numeric_vars.insert(k.clone(), *val);
+                    }
+                    crate::schema::VarInput::Detailed(r) => {
+                        if let Some(val) = r.initial {
+                            numeric_vars.insert(k.clone(), val);
+                        }
+                    }
+                    crate::schema::VarInput::Expr(_) => {}
+                }
+            }
+            for sk in &s.sketches {
+                if let Ok(solved_sk) = crate::sketch::solve_sketch(sk, &numeric_vars) {
+                    if !solved_sk.contour.is_empty() {
+                        has_contour = true;
+                    }
+                    if solved_sk.status == "under_constrained" && solved_sk.dof > 0 {
+                        directions.push(DecisionDirection {
+                            axis: "sketch_underconstrained".to_string(),
+                            priority: "high".to_string(),
+                            trigger_evidence: format!(
+                                "Sketch '{}' has {} remaining degree(s) of freedom (free_vars={}, rank={}).",
+                                solved_sk.id, solved_sk.dof, solved_sk.free_variables, solved_sk.jacobian_rank
+                            ),
+                            direction_for_ai: format!(
+                                "Ask the user or confirm blueprint dimensions to lock the remaining {} DoF on 2D sketch '{}' before committing extrusion/STEP export.",
+                                solved_sk.dof, solved_sk.id
+                            ),
+                            impact_on_blueprint: vec![format!("sketches.{}.constraints", solved_sk.id)],
+                        });
+                    } else if solved_sk.status == "over_constrained" {
+                        directions.push(DecisionDirection {
+                            axis: "sketch_overconstrained".to_string(),
+                            priority: "high".to_string(),
+                            trigger_evidence: format!(
+                                "Sketch '{}' has conflicting constraints (max_residual={:.3e}).",
+                                solved_sk.id, solved_sk.max_residual
+                            ),
+                            direction_for_ai: format!(
+                                "Resolve conflicting constraints on 2D sketch '{}' before building geometry.",
+                                solved_sk.id
+                            ),
+                            impact_on_blueprint: vec![format!("sketches.{}.constraints", solved_sk.id)],
+                        });
+                    } else if solved_sk.status == "invalid_geometry" {
+                        let first = solved_sk
+                            .offending_constraints
+                            .first()
+                            .map(|o| o.label.as_str())
+                            .unwrap_or("invalid_hole_or_profile");
+                        directions.push(DecisionDirection {
+                            axis: "sketch_invalid_geometry".to_string(),
+                            priority: "high".to_string(),
+                            trigger_evidence: format!(
+                                "Sketch '{}' has invalid 2D profile/hole geometry ({first}).",
+                                solved_sk.id
+                            ),
+                            direction_for_ai: format!(
+                                "Fix overlapping, outside, or boundary-crossing holes/edges on 2D sketch '{}' before extruding or exporting STEP.",
+                                solved_sk.id
+                            ),
+                            impact_on_blueprint: vec![format!("sketches.{}", solved_sk.id)],
+                        });
+                    }
+                }
+            }
+        }
+    }
+
     let high_missing = missing_views
         .iter()
         .filter(|m| m.priority == "high")

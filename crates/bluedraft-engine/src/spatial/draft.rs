@@ -1,12 +1,17 @@
 //! Emit the same native layout for reviewed strokes and posed observations.
 //! Bounds are in the evidence frame. Only the solver converts Y-up to Sculta.
 use super::{load_evidence, lock, Action, Interpretation, MarkKind, Observations, Source};
-use crate::{schema::BlueprintSpec, solve::solve_blueprint};
+use crate::{digest::sha256_hex, schema::BlueprintSpec, solve::solve_blueprint};
 use anyhow::{bail, ensure, Context, Result};
 use bluedraft_spatial::marks::{self, Profile};
 use glam::DVec2 as P;
 use serde_json::{json, Value};
-use std::{fmt::Write as _, path::Path};
+use std::{
+    collections::{HashMap, HashSet},
+    fmt::Write as _,
+    fs,
+    path::Path,
+};
 
 pub(super) struct Projection {
     pub origin: P,
@@ -1319,17 +1324,530 @@ fn shape_draft(
     Ok(d)
 }
 
+fn sanitize_plan_id(raw: &str, fallback: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
+        .collect();
+    let trimmed = cleaned.trim_matches('_');
+    if trimmed.is_empty() {
+        return fallback.to_string();
+    }
+    if trimmed.as_bytes()[0].is_ascii_alphabetic() {
+        trimmed.chars().take(48).collect()
+    } else {
+        format!("p_{}", trimmed.chars().take(46).collect::<String>())
+    }
+}
+
+fn canonical_json_into(v: &Value, out: &mut String) {
+    match v {
+        Value::Null => out.push_str("null"),
+        Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        Value::Number(n) => {
+            // Match JS `JSON.stringify` canonical numeric representation byte-for-byte:
+            // whole floats serialize without `.0`, and `-0.0` serializes as `0`.
+            if let Some(i) = n.as_i64() {
+                out.push_str(&i.to_string());
+            } else if let Some(u) = n.as_u64() {
+                out.push_str(&u.to_string());
+            } else if let Some(f) = n.as_f64() {
+                if !f.is_finite() {
+                    out.push_str("null");
+                } else if f == 0.0 {
+                    out.push('0');
+                } else if f.fract() == 0.0 && f.abs() < 9007199254740992.0 {
+                    out.push_str(&(f as i64).to_string());
+                } else {
+                    out.push_str(&n.to_string());
+                }
+            } else {
+                out.push_str(&n.to_string());
+            }
+        }
+        Value::String(s) => out.push_str(&serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string())),
+        Value::Array(arr) => {
+            out.push('[');
+            for (i, item) in arr.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                canonical_json_into(item, out);
+            }
+            out.push(']');
+        }
+        Value::Object(map) => {
+            out.push('{');
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            for (i, k) in keys.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str(&serde_json::to_string(k).unwrap_or_else(|_| "\"\"".to_string()));
+                out.push(':');
+                canonical_json_into(&map[*k], out);
+            }
+            out.push('}');
+        }
+    }
+}
+
+fn compute_plan_body_digest(plan: &Value) -> Option<String> {
+    let map = plan.as_object()?;
+    let mut body = serde_json::Map::new();
+    for (k, v) in map {
+        if k == "plan_id" || k == "plan_digest" {
+            continue;
+        }
+        body.insert(k.clone(), v.clone());
+    }
+    let mut canon = String::new();
+    canonical_json_into(&Value::Object(body), &mut canon);
+    Some(sha256_hex(canon.as_bytes()))
+}
+
+fn is_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn build_draft_from_brain_plan(
+    plan: &Value,
+    obs_sha256: &str,
+    expected_spatial_revision: Option<&str>,
+    expected_interpretation_digest: Option<&str>,
+    width_mm_override: Option<f64>,
+) -> Result<(Option<Draft>, Value)> {
+    let schema = plan.get("schema").and_then(Value::as_str).unwrap_or("");
+    let plan_id = plan.get("plan_id").and_then(Value::as_str).map(str::to_string);
+    let plan_digest = plan.get("plan_digest").and_then(Value::as_str).map(str::to_string);
+    let source_digest = plan.get("source_digest").and_then(Value::as_str).map(str::to_string);
+    let revision = plan.get("revision").and_then(Value::as_str).map(str::to_string);
+    let producer = plan.get("producer").and_then(Value::as_str);
+    let emit_eligible = plan.get("emit_eligible").and_then(Value::as_bool);
+    let entities = plan
+        .get("entities")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+
+    let mut binding_reasons: Vec<String> = Vec::new();
+    if schema != "bluedraft.component-plan.v1" && schema != "bluedraft.component-plan.v2" {
+        binding_reasons.push(format!("unexpected_schema:{schema}"));
+    }
+    if emit_eligible == Some(false) {
+        binding_reasons.push("plan_abstained_not_emit_eligible".to_string());
+    }
+    let stale_source = match source_digest.as_deref() {
+        Some(sd) if sd == obs_sha256 => false,
+        _ => {
+            binding_reasons.push("stale_source_digest".to_string());
+            true
+        }
+    };
+    let computed_digest = compute_plan_body_digest(plan);
+    match (plan_digest.as_deref(), computed_digest.as_deref()) {
+        (Some(claimed), Some(actual)) if is_sha256_hex(claimed) && claimed == actual => {
+            if let Some(pid) = plan_id.as_deref() {
+                let expected_pid = format!("bplan_{}", &actual[..16]);
+                if pid != expected_pid {
+                    binding_reasons.push("plan_id_digest_mismatch".to_string());
+                }
+            }
+        }
+        (Some(claimed), _) if !is_sha256_hex(claimed) => {
+            binding_reasons.push("invalid_plan_digest_format".to_string());
+        }
+        _ => {
+            binding_reasons.push("plan_digest_mismatch".to_string());
+        }
+    }
+    let mut stale_revision = false;
+    match revision.as_deref() {
+        Some(rev) if !rev.trim().is_empty() => {}
+        _ => {
+            binding_reasons.push("missing_plan_revision".to_string());
+            stale_revision = true;
+        }
+    }
+    if let Some(exp_rev) = expected_spatial_revision {
+        match plan.get("spatial_revision").and_then(Value::as_str) {
+            Some(plan_spatial_rev) if plan_spatial_rev != exp_rev => {
+                binding_reasons.push("stale_spatial_revision".to_string());
+                stale_revision = true;
+            }
+            None if producer == Some("spatial-brain-v2") => {
+                binding_reasons.push("missing_spatial_revision".to_string());
+                stale_revision = true;
+            }
+            _ => {}
+        }
+    }
+    if let Some(exp_interp) = expected_interpretation_digest {
+        match plan.get("interpretation_digest").and_then(Value::as_str) {
+            Some(plan_interp) if plan_interp != exp_interp => {
+                binding_reasons.push("stale_interpretation_digest".to_string());
+                stale_revision = true;
+            }
+            None if producer == Some("spatial-brain-v2") => {
+                binding_reasons.push("missing_interpretation_digest".to_string());
+                stale_revision = true;
+            }
+            _ => {}
+        }
+    }
+    let stale_plan = stale_source || stale_revision;
+    if !binding_reasons.is_empty() || entities.is_empty() {
+        let rejected_ids: Vec<Value> = entities
+            .iter()
+            .filter_map(|e| e.get("id").and_then(Value::as_str))
+            .map(|id| {
+                json!({
+                    "id": id,
+                    "reason": binding_reasons.first().cloned().unwrap_or_else(|| "empty_plan".to_string())
+                })
+            })
+            .collect();
+        let receipt = json!({
+            "schema": "bluedraft.component-plan-receipt.v1",
+            "consumer": "spatial-emit-layout",
+            "plan_id": plan_id,
+            "plan_digest": plan_digest,
+            "verified_plan_digest": computed_digest,
+            "source_digest": source_digest,
+            "revision": revision,
+            "binding_valid": binding_reasons.is_empty(),
+            "stale_plan": stale_plan,
+            "binding_reasons": binding_reasons,
+            "applied_ids": [],
+            "rejected_ids": rejected_ids,
+            "unmatched_ids": [],
+            "geometry_deltas": [],
+            "actual_checks": [
+                "verify_source_digest",
+                "verify_plan_digest",
+                "verify_plan_revision",
+                "verify_spatial_revision"
+            ]
+        });
+        return Ok((None, receipt));
+    }
+
+    // Parse entities & relations into a topologically ordered native `[layout]` Draft (units = meters)
+    #[derive(Clone)]
+    struct Ent {
+        id: String,
+        size_mm: [f64; 3],
+        pos_mm: [f64; 3],
+        primitive: String,
+        fillet_mm: f64,
+        bore_ratio: Option<f64>,
+        finish_hex: String,
+        finish_class: String,
+        grounded: bool,
+    }
+    let mut parsed: Vec<Ent> = Vec::new();
+    let mut by_id: HashMap<String, usize> = HashMap::new();
+    let mut rejected_ids: Vec<Value> = Vec::new();
+    let mut max_span_x = 0.0_f64;
+    for (idx, e) in entities.iter().enumerate() {
+        let raw_id = e
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or("part");
+        let id = sanitize_plan_id(raw_id, &format!("part_{}", idx + 1));
+        if by_id.contains_key(&id) {
+            rejected_ids.push(json!({
+                "id": id,
+                "raw_id": raw_id,
+                "reason": "duplicate_entity_id"
+            }));
+            continue;
+        }
+        let hint = e.get("geometry_hint").unwrap_or(&Value::Null);
+        let sz = hint.get("size_mm").and_then(Value::as_array);
+        let ps = hint.get("pos_mm").and_then(Value::as_array);
+        let size_mm = if let Some(a) = sz.filter(|a| a.len() == 3) {
+            [
+                a[0].as_f64().unwrap_or(50.0).max(4.0),
+                a[1].as_f64().unwrap_or(50.0).max(4.0),
+                a[2].as_f64().unwrap_or(50.0).max(4.0),
+            ]
+        } else {
+            [50.0, 50.0, 50.0]
+        };
+        let pos_mm = if let Some(a) = ps.filter(|a| a.len() == 3) {
+            [
+                a[0].as_f64().unwrap_or(0.0),
+                a[1].as_f64().unwrap_or(size_mm[1] * 0.5).max(size_mm[1] * 0.5),
+                a[2].as_f64().unwrap_or(0.0),
+            ]
+        } else {
+            [0.0, size_mm[1] * 0.5, 0.0]
+        };
+        max_span_x = max_span_x.max((pos_mm[0].abs() + 0.5 * size_mm[0]) * 2.0);
+        let hex_raw = hint.get("finish_hex").and_then(Value::as_str).unwrap_or("8c949e");
+        let finish_hex = if hex_raw.len() == 6 && hex_raw.chars().all(|c| c.is_ascii_hexdigit()) {
+            hex_raw.to_string()
+        } else {
+            "8c949e".to_string()
+        };
+        let finish_class = if hint.get("finish_class").and_then(Value::as_str) == Some("metal") {
+            "steel"
+        } else {
+            "polymer"
+        }
+        .to_string();
+        by_id.insert(id.clone(), parsed.len());
+        parsed.push(Ent {
+            id,
+            size_mm,
+            pos_mm,
+            primitive: hint.get("primitive").and_then(Value::as_str).unwrap_or("box").to_string(),
+            fillet_mm: hint.get("fillet_mm").and_then(Value::as_f64).unwrap_or(0.0).max(0.0),
+            bore_ratio: hint.get("bore_ratio").and_then(Value::as_f64),
+            finish_hex,
+            finish_class,
+            grounded: e.get("grounded").and_then(Value::as_bool).unwrap_or(false),
+        });
+    }
+    if !parsed.is_empty() && !parsed.iter().any(|e| e.grounded) {
+        if let Some((best_i, _)) = parsed.iter().enumerate().min_by(|a, b| {
+            let ay = a.1.pos_mm[1] - 0.5 * a.1.size_mm[1];
+            let by = b.1.pos_mm[1] - 0.5 * b.1.size_mm[1];
+            ay.total_cmp(&by)
+        }) {
+            parsed[best_i].grounded = true;
+        }
+    }
+
+    let scale = match (width_mm_override, max_span_x > 1.0) {
+        (Some(w_mm), true) if w_mm > 1.0 => (w_mm / max_span_x) * 0.001,
+        _ => 0.001,
+    };
+
+    let mut support_of: HashMap<String, (String, String)> = HashMap::new();
+    if let Some(rels) = plan.get("relations").and_then(Value::as_array) {
+        for rel in rels {
+            if rel.get("kind").and_then(Value::as_str) == Some("rests_on") {
+                if let (Some(from), Some(to)) = (
+                    rel.get("from").and_then(Value::as_str),
+                    rel.get("to").and_then(Value::as_str),
+                ) {
+                    let f_id = sanitize_plan_id(from, "");
+                    let t_id = sanitize_plan_id(to, "");
+                    if by_id.contains_key(&f_id) && by_id.contains_key(&t_id) && f_id != t_id {
+                        let face = rel.get("face").and_then(Value::as_str).unwrap_or("top");
+                        let valid_face = match face {
+                            "top" | "bottom" | "left" | "right" | "front" | "back" => face,
+                            _ => "top",
+                        };
+                        support_of
+                            .entry(f_id)
+                            .or_insert_with(|| (t_id, valid_face.to_string()));
+                    }
+                }
+            }
+        }
+    }
+
+    // Topological order: grounded first, parents before children
+    let mut order_src: Vec<usize> = (0..parsed.len()).collect();
+    order_src.sort_by(|&a, &b| {
+        let ea = &parsed[a];
+        let eb = &parsed[b];
+        eb.grounded.cmp(&ea.grounded).then_with(|| {
+            let ay = ea.pos_mm[1] - 0.5 * ea.size_mm[1];
+            let by = eb.pos_mm[1] - 0.5 * eb.size_mm[1];
+            ay.total_cmp(&by)
+        })
+    });
+    let mut ordered: Vec<usize> = Vec::new();
+    let mut placed: HashSet<String> = HashSet::new();
+    let mut visiting: HashSet<String> = HashSet::new();
+    fn visit_idx(
+        idx: usize,
+        parsed: &[Ent],
+        by_id: &HashMap<String, usize>,
+        support_of: &HashMap<String, (String, String)>,
+        placed: &mut HashSet<String>,
+        visiting: &mut HashSet<String>,
+        ordered: &mut Vec<usize>,
+    ) {
+        let id = &parsed[idx].id;
+        if placed.contains(id) || visiting.contains(id) {
+            return;
+        }
+        visiting.insert(id.clone());
+        if let Some((parent, _)) = support_of.get(id) {
+            if let Some(&p_idx) = by_id.get(parent) {
+                visit_idx(p_idx, parsed, by_id, support_of, placed, visiting, ordered);
+            }
+        }
+        visiting.remove(id);
+        placed.insert(id.clone());
+        ordered.push(idx);
+    }
+    for idx in order_src {
+        visit_idx(idx, &parsed, &by_id, &support_of, &mut placed, &mut visiting, &mut ordered);
+    }
+
+    let span_m = width_mm_override
+        .filter(|&w| w > 1.0)
+        .map(|w| w * 0.001)
+        .unwrap_or_else(|| (max_span_x * scale).max(0.02));
+    let mut d = Draft::default();
+    writeln!(
+        d.vars,
+        "# Brain Component-Relationship Plan {} (digest {})\nspan = {span_m:.6}",
+        plan_id.as_deref().unwrap_or("plan"),
+        plan_digest.as_deref().unwrap_or("none")
+    )?;
+    let mut palette_entries: Vec<String> = Vec::new();
+    let mut emitted: HashSet<String> = HashSet::new();
+    let mut placed_pos: HashMap<String, [f64; 3]> = HashMap::new();
+    let mut applied_ids: Vec<String> = Vec::new();
+    let mut geometry_deltas: Vec<Value> = Vec::new();
+
+    for idx in ordered {
+        let ent = &parsed[idx];
+        let w = (ent.size_mm[0] * scale).max(0.004);
+        let h = (ent.size_mm[1] * scale).max(0.004);
+        let dep = (ent.size_mm[2] * scale).max(0.004);
+        let x = ent.pos_mm[0] * scale;
+        let y = (ent.pos_mm[1] * scale).max(0.5 * h);
+        let z = ent.pos_mm[2] * scale;
+
+        palette_entries.push(format!(
+            r#"{}="{}:{}""#,
+            ent.id, ent.finish_class, ent.finish_hex
+        ));
+
+        let (prim, actual_mm) = if let Some(br) = ent.bore_ratio.filter(|&b| (0.18..=0.72).contains(&b)) {
+            let outer_r = (0.5 * w.min(h)).max(0.003);
+            let bore_r = (outer_r * br).clamp(0.0012, (outer_r - 0.0012).max(0.0012));
+            (
+                format!("rz {outer_r:.4},{bore_r:.4},{dep:.4}"),
+                [2.0 * outer_r * 1000.0, 2.0 * outer_r * 1000.0, dep * 1000.0],
+            )
+        } else if ent.primitive == "cy" {
+            // Preserve circular radius from `min(w, dep)` when near-circular; fall back to box
+            // when elliptical so measured depth is never silently discarded!
+            let aspect = w.max(dep) / w.min(dep).max(0.001);
+            if aspect <= 1.35 {
+                let cyl_r = (0.5 * w.min(dep)).max(0.002);
+                (
+                    format!("cy {cyl_r:.4},{h:.4}"),
+                    [2.0 * cyl_r * 1000.0, h * 1000.0, 2.0 * cyl_r * 1000.0],
+                )
+            } else {
+                (
+                    format!("box {w:.4},{h:.4},{dep:.4}"),
+                    [w * 1000.0, h * 1000.0, dep * 1000.0],
+                )
+            }
+        } else if ent.primitive == "plate" {
+            (
+                format!("plate {w:.4},{h:.4},{dep:.4}"),
+                [w * 1000.0, h * 1000.0, dep * 1000.0],
+            )
+        } else {
+            (
+                format!("box {w:.4},{h:.4},{dep:.4}"),
+                [w * 1000.0, h * 1000.0, dep * 1000.0],
+            )
+        };
+
+        let fillet = if !prim.starts_with("cy") && !prim.starts_with("rz") && ent.fillet_mm >= 0.4 {
+            let r = (ent.fillet_mm * scale).min(w.min(h).min(dep) * 0.2);
+            if r >= 0.0004 {
+                format!(" r={r:.4}")
+            } else {
+                String::new()
+            }
+        } else {
+            String::new()
+        };
+
+        let placement = if ent.grounded {
+            placed_pos.insert(ent.id.clone(), [x, 0.5 * h, z]);
+            format!("on=ground x={x:.4} z={z:.4}")
+        } else if let Some((parent, face)) = support_of.get(&ent.id).filter(|(p, _)| emitted.contains(p)) {
+            let p_pos = placed_pos.get(parent).copied().unwrap_or([0.0, 0.0, 0.0]);
+            let dx = x - p_pos[0];
+            let dz = z - p_pos[2];
+            placed_pos.insert(ent.id.clone(), [p_pos[0] + dx, y, p_pos[2] + dz]);
+            format!("on={parent}.{face} x={dx:.4} z={dz:.4}")
+        } else {
+            placed_pos.insert(ent.id.clone(), [x, y, z]);
+            format!("x={x:.4} y={y:.4} z={z:.4}")
+        };
+
+        writeln!(d.solids, ":lyr_{}", ent.id)?;
+        writeln!(d.solids, "{} {} {} {}{}", ent.id, ent.id, prim, placement, fillet)?;
+        d.links.push(json!({"part": ent.id, "grounded": ent.grounded}));
+        emitted.insert(ent.id.clone());
+        applied_ids.push(ent.id.clone());
+        let max_delta = (actual_mm[0] - ent.size_mm[0])
+            .abs()
+            .max((actual_mm[1] - ent.size_mm[1]).abs())
+            .max((actual_mm[2] - ent.size_mm[2]).abs());
+        geometry_deltas.push(json!({
+            "entity_id": ent.id,
+            "planned_size_mm": ent.size_mm,
+            "actual_size_mm": [(actual_mm[0]*100.0).round()/100.0, (actual_mm[1]*100.0).round()/100.0, (actual_mm[2]*100.0).round()/100.0],
+            "max_delta_mm": (max_delta*100.0).round()/100.0
+        }));
+    }
+
+    d.palette = palette_entries.join(", ");
+    for ent in &parsed {
+        if ent.grounded && emitted.contains(&ent.id) {
+            writeln!(d.tracks, "\n[[constraints]]\nkind = \"grounded\"\npart = \"lyr_{}\"", ent.id)?;
+        }
+    }
+
+    let receipt = json!({
+        "schema": "bluedraft.component-plan-receipt.v1",
+        "consumer": "spatial-emit-layout",
+        "plan_id": plan_id,
+        "plan_digest": plan_digest,
+        "verified_plan_digest": computed_digest,
+        "source_digest": source_digest,
+        "revision": revision,
+        "binding_valid": true,
+        "stale_plan": false,
+        "binding_reasons": [],
+        "unique_entity_ids": rejected_ids.is_empty(),
+        "applied_ids": applied_ids,
+        "rejected_ids": rejected_ids,
+        "unmatched_ids": [],
+        "geometry_deltas": geometry_deltas,
+        "actual_checks": ["verify_source_digest", "verify_plan_digest", "verify_spatial_revision", "solve_blueprint"]
+    });
+    Ok((Some(d), receipt))
+}
+
 pub fn emit_layout(report: &Path, out: &Path) -> Result<Value> {
-    emit_with_options(report, out, None, false)
+    emit_with_brain_plan(report, out, None, false, None)
 }
 pub fn emit_with_surface(report: &Path, out: &Path, input: Option<&Path>) -> Result<Value> {
-    emit_with_options(report, out, input, false)
+    emit_with_brain_plan(report, out, input, false, None)
 }
 pub fn emit_with_options(
     report: &Path,
     out: &Path,
     input: Option<&Path>,
     openable_doors: bool,
+) -> Result<Value> {
+    emit_with_brain_plan(report, out, input, openable_doors, None)
+}
+pub fn emit_with_brain_plan(
+    report: &Path,
+    out: &Path,
+    input: Option<&Path>,
+    openable_doors: bool,
+    brain_plan: Option<&Path>,
 ) -> Result<Value> {
     let parent = report
         .parent()
@@ -1353,7 +1871,98 @@ pub fn emit_with_options(
                 .any(|c| c.action == Action::PreserveUnknown && c.target == r.subject),
         "resolve the review before emitting detailed geometry"
     );
-    let d = if let Some(a) = r.automatic.as_ref().and_then(|o| o.assembly.as_ref()) {
+    let mut brain_receipt: Option<Value> = None;
+    let brain_draft: Option<Draft> = if let Some(bp_path) = brain_plan {
+        let obs_bytes = fs::read(parent.join("observations.json"))
+            .context("reading spatial/observations.json to verify Brain plan source_digest")?;
+        let obs_sha256 = sha256_hex(&obs_bytes);
+        let interp_bytes = fs::read(report)
+            .context("reading spatial/interpretation.json to verify Brain plan interpretation_digest")?;
+        let interp_sha256 = sha256_hex(&interp_bytes);
+        let raw_plan: Value = serde_json::from_slice(
+            &fs::read(bp_path).with_context(|| format!("reading brain plan {}", bp_path.display()))?,
+        )
+        .context("parsing brain plan JSON")?;
+        let plan_obj = raw_plan.get("component_plan").unwrap_or(&raw_plan);
+        let ent_count = plan_obj.get("entities").and_then(Value::as_array).map_or(0, Vec::len);
+        let rel_count = plan_obj.get("relations").and_then(Value::as_array).map_or(0, Vec::len);
+        let op_count = plan_obj.get("openings").and_then(Value::as_array).map_or(0, Vec::len);
+        let plan_mode = plan_obj.get("plan_mode").and_then(Value::as_str).unwrap_or("");
+        let has_multiview_auto = r.automatic.is_some();
+        // NEVER bypass native `survey(&obs, openable_doors)` on depth bundles or openable-door requests!
+        // Preserves all measured walls, openings, and hinged doors while still verifying & attaching the Brain receipt.
+        let preserve_native_survey =
+            matches!(r.source, Source::Bundle) || openable_doors || plan_mode == "delta_overlays";
+        if preserve_native_survey {
+            let (_, mut receipt) = build_draft_from_brain_plan(
+                plan_obj,
+                &obs_sha256,
+                Some(&r.revision),
+                Some(&interp_sha256),
+                r.width_mm,
+            )?;
+            receipt["mode"] = json!("native_survey_preserved_with_verified_plan");
+            receipt["native_baseline_preserved"] = json!(true);
+            receipt["openable_doors_preserved"] = json!(openable_doors);
+            if receipt.get("binding_valid").and_then(Value::as_bool) == Some(true) {
+                let mut rej: Vec<Value> = receipt
+                    .get("rejected_ids")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                for id in receipt
+                    .get("applied_ids")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default()
+                {
+                    rej.push(json!({"id": id, "reason": "preserved_native_survey_baseline"}));
+                }
+                receipt["applied_ids"] = json!([]);
+                receipt["rejected_ids"] = json!(rej);
+            }
+            brain_receipt = Some(receipt);
+            None
+        } else if has_multiview_auto && ent_count <= 1 && rel_count == 0 && op_count == 0 {
+            let (_, mut receipt) = build_draft_from_brain_plan(
+                plan_obj,
+                &obs_sha256,
+                Some(&r.revision),
+                Some(&interp_sha256),
+                r.width_mm,
+            )?;
+            if receipt.get("binding_valid").and_then(Value::as_bool) == Some(true) {
+                let rej: Vec<Value> = receipt
+                    .get("applied_ids")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|id| json!({"id": id, "reason": "superseded_by_multiview_automatic_shape"}))
+                    .collect();
+                receipt["applied_ids"] = json!([]);
+                receipt["rejected_ids"] = json!(rej);
+            }
+            brain_receipt = Some(receipt);
+            None
+        } else {
+            let (maybe_draft, receipt) = build_draft_from_brain_plan(
+                plan_obj,
+                &obs_sha256,
+                Some(&r.revision),
+                Some(&interp_sha256),
+                r.width_mm,
+            )?;
+            brain_receipt = Some(receipt);
+            maybe_draft
+        }
+    } else {
+        None
+    };
+
+    let d = if let Some(bd) = brain_draft {
+        bd
+    } else if let Some(a) = r.automatic.as_ref().and_then(|o| o.assembly.as_ref()) {
         ensure!(
             input.is_none(),
             "rolling assembly does not embed reference media"
@@ -1411,6 +2020,22 @@ solids="""
     let spec: BlueprintSpec = toml::from_str(&text)?;
     let solved = solve_blueprint(&spec)?;
     ensure!(solved.passed, "draft failed native constraints");
+    let mut seen_solved_ids: HashSet<&str> = HashSet::new();
+    let mut dup_solved_ids: Vec<String> = Vec::new();
+    for p in &solved.parts {
+        if !seen_solved_ids.insert(p.id.as_str()) && !dup_solved_ids.iter().any(|x| x == &p.id) {
+            dup_solved_ids.push(p.id.clone());
+        }
+    }
+    ensure!(
+        dup_solved_ids.is_empty(),
+        "draft failed unique solved part ID check: {}",
+        dup_solved_ids.join(", ")
+    );
+    if let Some(ref mut receipt) = brain_receipt {
+        receipt["unique_solved_ids"] = json!(true);
+        receipt["solved_part_count"] = json!(solved.parts.len());
+    }
     let mut entries = if let Some(src) = input {
         super::surface::material(&r, &spec, src)?
     } else {
@@ -1421,7 +2046,16 @@ solids="""
         text.into_bytes(),
     ));
     super::surface::save(out_dir, entries)?;
-    Ok(
-        json!({"output":out,"revision":r.revision,"scale":r.scale,"solids":d.links.len(),"clipped_runs":d.cuts,"supports":d.links}),
-    )
+    let mut out_val = json!({
+        "output": out,
+        "revision": r.revision,
+        "scale": r.scale,
+        "solids": d.links.len(),
+        "clipped_runs": d.cuts,
+        "supports": d.links
+    });
+    if let Some(receipt) = brain_receipt {
+        out_val["brain_receipt"] = receipt;
+    }
+    Ok(out_val)
 }

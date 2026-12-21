@@ -12,6 +12,7 @@ name = "bluedraft-mcp"
 path = "src/main.rs"
 
 [dependencies]
+bluedraft-rig.workspace = true
 anyhow.workspace = true
 base64.workspace = true
 bluedraft-core.workspace = true

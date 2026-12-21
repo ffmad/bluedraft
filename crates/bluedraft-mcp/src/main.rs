@@ -23,7 +23,9 @@ use bluedraft_core::mesh::OrthoView;
 use bluedraft_core::plan::{analyze_missing_pieces, build_scope_tree};
 use bluedraft_core::publish::{publish_asset, PublishOptions, PublishTarget};
 use bluedraft_core::schema::{
-    schema_reference_json, schema_reference_text, BlueprintSpec, DetailLevel, Units,
+    blueprint_template, list_blueprint_templates, parse_blueprint_toml, schema_reference_compact,
+    schema_reference_filtered, schema_reference_json, schema_reference_text, BlueprintSpec,
+    DetailLevel, Units,
 };
 use bluedraft_core::solve::{
     run_query, solve_blueprint, try_var_overrides, QueryRequest, SolvedBlueprint,
@@ -40,7 +42,21 @@ use std::collections::BTreeMap;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 
+#[path = "../../bluedraft-cli/src/mate_report.rs"]
+mod mate_report;
+#[path = "../../bluedraft-cli/src/probe_io.rs"]
+mod probe_io;
+#[path = "../../bluedraft-cli/src/character_motion.rs"]
+mod character_motion;
+
+fn motion_ops() -> Vec<&'static str> {
+    let mut ops = vec!["capabilities","perform","infer_rig","auto_rig","organic_rig","organic_perform","bind_surface_pins","eval_surface_pins","observe_video_motion","observe_frames","evaluate_loads","precut","precut_chain","axial_release","support_release","audit_skin_fold","breakable_prop"];
+    ops.extend(character_motion::OPS.iter().map(|&(op, _)| op));
+    ops
+}
+
 struct Session {
+    loaded_digest: Option<String>,
     spec_path: Option<PathBuf>,
     spec: Option<BlueprintSpec>,
     solved: Option<SolvedBlueprint>,
@@ -50,6 +66,7 @@ struct Session {
 impl Session {
     fn new() -> Self {
         Self {
+            loaded_digest: None,
             spec_path: None,
             spec: None,
             solved: None,
@@ -57,16 +74,40 @@ impl Session {
         }
     }
 
+    // Re-read the full tree for every verification. Even a byte-identical
+    // root may now reference an edited mate in a child blueprint.
+    fn refresh(&mut self, args: &Value) -> Result<(), String> {
+        let path = match args.get("spec") {
+            Some(Value::String(s)) => Some(s.clone()),
+            None => self.spec_path.as_ref().map(|p| p.to_string_lossy().into_owned()),
+            _ => {
+                self.clear_blueprint();
+                return Err("spec must be a blueprint path".into());
+            }
+        };
+        self.ensure_loaded(path.as_deref())
+    }
+
+    fn clear_blueprint(&mut self) {
+        self.loaded_digest = None;
+        self.spec_path = None;
+        self.spec = None;
+        self.solved = None;
+    }
+
     fn ensure_loaded(&mut self, path_arg: Option<&str>) -> Result<(), String> {
         if let Some(p) = path_arg {
+            // A failed switch must not leave the previous assembly active.
+            self.clear_blueprint();
             let pb = PathBuf::from(p);
             let raw = std::fs::read_to_string(&pb).map_err(|e| format!("read {p}: {e}"))?;
             let bp: BlueprintSpec = if pb.extension().and_then(|s| s.to_str()) == Some("json") {
                 serde_json::from_str(&raw).map_err(|e| format!("parse json: {e}"))?
             } else {
-                toml::from_str(&raw).map_err(|e| format!("parse toml: {e}"))?
+                parse_blueprint_toml(&raw).map_err(|e| format!("parse toml: {e}"))?
             };
             let solved = solve_blueprint_tree(&pb).map_err(|e| format!("solve: {e}"))?;
+            self.loaded_digest = Some(bluedraft_core::digest::sha256_hex(raw.as_bytes()));
             self.spec_path = Some(pb);
             self.spec = Some(bp);
             self.solved = Some(solved);
@@ -127,6 +168,7 @@ fn tool_definitions() -> Value {
             "vars":{"type":"array","items":{"type":"string"},"description":"Optional explicit subset of [vars] keys to tune (omit to auto-discover editable non-MEASURED scalars)"},
             "budget_secs":{"type":"number","default":15.0},
             "max_evals":{"type":"integer","default":96},
+            "expected_source":{"type":"string"},
             "max_delta_frac":{"type":"number","default":0.45},
             "size":{"type":"integer","default":384},
             "out_dir":{"type":"string","description":"Optional directory for before/after Red/Blue edge-diff overlays and fit_report.json"},
@@ -188,11 +230,26 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "schema",
-            "description": "Return the exact canonical BlueDraft TOML schema enums, constraint/material-rule fields, coordinate conventions, and CLI quick-reference for zero-retry blueprint authoring.",
+            "description": "Return BlueDraft TOML schema enums, constraint fields (including peg_socket and seat_face), material rules and CLI quick-reference. Use list=true, fields=['enums.joint_kind'], or search='hinge' for progressive minimal-token discovery, or format='compact' for the 1-page cheat sheet.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "format": { "type": "string", "enum": ["text", "json"], "default": "text" }
+                    "format": { "type": "string", "enum": ["text", "compact", "json"], "default": "text" },
+                    "list": { "type": "boolean", "default": false, "description": "Return only top-level section names and template IDs." },
+                    "fields": { "type": "array", "items": { "type": "string" }, "description": "Dot-paths to project, e.g. ['enums.joint_kind', 'constraint_fields.grounded']." },
+                    "search": { "type": "string", "description": "Case-insensitive substring search across all schema sections and templates." }
+                }
+            }
+        },
+        {
+            "name": "template",
+            "description": "List or emit solver-verified starter .bp.toml blueprint templates (enclosure, hinged_case, instrument, furniture, architecture) with optional minimal=true to strip comments.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "archetype": { "type": "string", "description": "Template archetype ID (omit or set list=true to list all)." },
+                    "list": { "type": "boolean", "default": false },
+                    "minimal": { "type": "boolean", "default": true }
                 }
             }
         },
@@ -205,6 +262,52 @@ fn tool_definitions() -> Value {
                     "category": { "type": "string", "description": "Optional filter: electronics | fasteners | ergonomics | game_hardware" }
                 }
             }
+        },
+        {
+            "name":"reference_links",
+            "description":"Check geometric overlap for 2–4 local stills. Keep identity and shared art direction separate.",
+            "annotations":{"readOnlyHint":true},
+            "inputSchema":{"type":"object","required":["views"],"properties":{"views":{"type":"array","minItems":2,"maxItems":4,
+              "items":{"type":"object","required":["ref_id","image_path"],"properties":{"ref_id":{"type":"string"},"image_path":{"type":"string"}}}}}}
+        },
+        {
+            "name":"reference_controls",
+            "description":"Inspect editable variables and source_sha256. Pass expected_source and values in authored units for a read-only source proposal.",
+            "annotations":{"readOnlyHint":true},
+            "inputSchema":{"type":"object","additionalProperties":false,"required":["spec"],"properties":{
+                "spec":{"type":"string"},"expected_source":{"type":"string"},"values":{"type":"object","additionalProperties":{"type":"number"}}
+            }}
+        },
+        {
+            "name":"fbx_intake",
+            "description":"Inspect a local binary FBX and report conversion losses and source and GLB hashes. Does not write files. Convert via bluedraft import-fbx --out in the local app.",
+            "inputSchema":{"type":"object","required":["path"],"additionalProperties":false,"properties":{"path":{"type":"string"}}}
+        },
+        {
+            "name":"sketch_report",
+            "description":"Solve bounded 2D sketches in blueprint TOML. Returns remaining freedoms and solved mates. No changes to the loaded project.",
+            "inputSchema":{"type":"object","required":["blueprint"],"additionalProperties":false,"properties":{"blueprint":{"type":"string"}}}
+        },
+        {
+            "name":"motion",
+            "description":"Infer rig bindings from a node hierarchy and mesh-local vertices with auto_rig, infer an organic skeleton and skin weights from world-space triangle meshes with organic_rig, direct a character with organic_perform using joints, bounds, variant, fps and beats of kind and frames, rehearse a score, recover motion from tracks or inspect bond loads. For tap, reach and jumps use target_world and support_height_m in metres, support_velocity_mps for moving decks. Use breakable_prop for 3 to 8 rigid box assemblies with authored bond ratings in SI units, or audit_skin_fold with corresponding rest and posed triangle vertices. Use support_release to compare declared eccentric rated and overload forces on a cut solid. For human_perform send body (stature_m and preset), fps and beats (kind and duration_s), optionally coupled_face. For export_human_glb wrap that object in performance for a read-only GLB audit and SHA-256. Use face_perform for gaze and expression, hand_perform for gestures, direct_dialogue for text cues, social_scene for actor turns, frame_character_shot for framing, simulate_secondary_chain for motion following an anchor, or audit_human_proportions to check the rest pose. Use capabilities for response schemas. No file writes.",
+            "annotations":{"readOnlyHint":true},
+            "inputSchema":{"type":"object","required":["op"],"properties":{"op":{"type":"string","enum":motion_ops()}}}
+        },
+        {
+            "name":"source_probe",
+            "description":"Read-only signed sections and visible residuals for two registered, static GLBs or triangulated OBJs. A single view cannot identify depth translation.",
+            "annotations":{"readOnlyHint":true},
+            "inputSchema":{"type":"object","additionalProperties":false,"required":["reference","candidate","options"],"properties":{
+                "reference":{"type":"string"},"candidate":{"type":"string"},
+                "options":{"type":"object","additionalProperties":false,"required":["views","scale_mode"],"properties":{
+                    "views":{"type":"array","minItems":1,"maxItems":6,"uniqueItems":true,"items":{"enum":["front","back","left","right","top","bottom"]}},
+                    "scale_mode":{"enum":["metric","relative"]},"input_units":{"enum":["mm","cm","m"]},
+                    "slices":{"type":"array","maxItems":256,"items":{"type":"object","required":["axis","at","scan_axis","scan_at"]}},
+                    "resolution":{"type":"integer","minimum":16,"maximum":512},
+                    "max_peaks":{"type":"integer","minimum":1,"maximum":32}
+                }}
+            }}
         },
         {
             "name": "trace",
@@ -345,7 +448,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "load_solve",
-            "description": "Load and solve a *.bp.toml blueprint (optionally recursive across all Russian-doll sub_blueprints), evaluate all constraints & CoM stability, and optionally emit solved_params.sculta, blueprint.json, and blueprint_2d.svg.",
+            "description": "Load and solve a *.bp.toml blueprint (optionally recursive across all Russian-doll sub_blueprints), predict static mates, evaluate constraints and CoM stability, and optionally emit solved_params.sculta, blueprint.json, and blueprint_2d.svg.",
             "inputSchema": {
                 "type": "object",
                 "required": ["spec"],
@@ -433,7 +536,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "verify",
-            "description": "Run strict geometry (CC=1, Z-fighting, swept kinematics, drift, bevels) and/or texture/UV/PBR calibration verification on a compiled .glb.",
+            "description": "Run strict geometry (CC=1, Z-fighting, swept kinematics, drift, bevels, measured mate_checks) and/or texture verification on a GLB. Press fits report dimensional interference only.",
             "inputSchema": {
                 "type": "object",
                 "required": ["glb"],
@@ -613,14 +716,47 @@ fn handle_tool_call(session: &mut Session, name: &str, args: &Value) -> Value {
             }
         }
         "schema" => {
-            let fmt = args
-                .get("format")
-                .and_then(|v| v.as_str())
-                .unwrap_or("text");
-            if fmt == "json" {
-                ok_text(serde_json::to_string_pretty(&schema_reference_json()).unwrap_or_default())
+            let list = args.get("list").and_then(|v| v.as_bool()).unwrap_or(false);
+            let search = args.get("search").and_then(|v| v.as_str());
+            let fields: Vec<String> = args
+                .get("fields")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if list || !fields.is_empty() || search.is_some() {
+                let filtered = schema_reference_filtered(&fields, search, list);
+                ok_text(serde_json::to_string_pretty(&filtered).unwrap_or_default())
             } else {
-                ok_text(schema_reference_text())
+                let fmt = args
+                    .get("format")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("text");
+                if fmt == "json" {
+                    ok_text(serde_json::to_string_pretty(&schema_reference_json()).unwrap_or_default())
+                } else if fmt == "compact" {
+                    ok_text(schema_reference_compact())
+                } else {
+                    ok_text(schema_reference_text())
+                }
+            }
+        }
+        "template" => {
+            let list = args.get("list").and_then(|v| v.as_bool()).unwrap_or(false);
+            let archetype = args.get("archetype").and_then(|v| v.as_str());
+            let minimal = args.get("minimal").and_then(|v| v.as_bool()).unwrap_or(true);
+            if list || archetype.is_none() {
+                ok_text(
+                    serde_json::to_string_pretty(&list_blueprint_templates()).unwrap_or_default(),
+                )
+            } else {
+                match blueprint_template(archetype.unwrap_or(""), minimal) {
+                    Ok(toml_str) => ok_text(toml_str),
+                    Err(e) => err_text(e.to_string()),
+                }
             }
         }
         "standards" => {
@@ -630,6 +766,106 @@ fn handle_tool_call(session: &mut Session, name: &str, args: &Value) -> Value {
                 .filter(|s| cat.map(|c| s.category == c).unwrap_or(true))
                 .collect();
             ok_text(serde_json::to_string_pretty(&items).unwrap_or_default())
+        }
+        "reference_links" => match bluedraft_core::reference_controls::links(&args){
+            Ok(v)=>ok_text(v.to_string()),Err(e)=>err_text(format!("reference_links: {e:#}"))
+        },
+        "reference_controls" => {
+            let run=||->anyhow::Result<Value>{
+                let path=Path::new(args["spec"].as_str().ok_or_else(||anyhow::anyhow!("missing spec"))?);
+                let vals=serde_json::from_value(args.get("values").cloned().unwrap_or_else(||json!({})))?;
+                bluedraft_core::reference_controls::plan(path,args["expected_source"].as_str(),&vals)
+            };
+            match run(){Ok(v)=>ok_text(v.to_string()),Err(e)=>err_text(format!("reference_controls: {e:#}"))}
+        }
+        "fbx_intake" => {
+            let run = || -> anyhow::Result<String> {
+                use std::io::Read;
+                let path=Path::new(args["path"].as_str().ok_or_else(||anyhow::anyhow!("missing path"))?);
+                anyhow::ensure!(path.is_file()&&path.extension().and_then(|s|s.to_str()).is_some_and(|s|s.eq_ignore_ascii_case("fbx")), "expected a local .fbx file");
+                let mut bytes=Vec::new();
+                std::fs::File::open(path)?.take(20*1024*1024+1).read_to_end(&mut bytes)?;
+                anyhow::ensure!(bytes.len()<=20*1024*1024, "intake exceeds 20 MiB");
+                let (_,report)=bluedraft_core::fbx_intake::import_fbx_bytes(&bytes)?;
+                Ok(serde_json::to_string(&report)?)
+            };
+            match run(){Ok(v)=>ok_text(v),Err(e)=>err_text(format!("fbx_intake: {e:#}"))}
+        }
+        "sketch_report" => {
+            let run=||->anyhow::Result<Value>{
+                let text=args["blueprint"].as_str().ok_or_else(||anyhow::anyhow!("missing blueprint"))?;
+                anyhow::ensure!(text.len()<=1024*1024,"blueprint exceeds 1 MiB");
+                let spec=bluedraft_core::schema::parse_blueprint_toml(text)?;
+                anyhow::ensure!((1..=16).contains(&spec.sketches.len())&&spec.sketches.iter().all(|s|
+                  s.points.len()<=96&&s.constraints.len()<=256&&s.lines.len()+s.arcs.len()+s.circles.len()<=256),
+                  "check sketch counts and solve limits");
+                let solved=bluedraft_core::solve::solve_blueprint(&spec)?;
+                Ok(json!({"schema":"bluedraft.sketch-report.v1","units":solved.units,
+                  "source_sha256":bluedraft_core::digest::sha256_hex(text.as_bytes()),
+                  "sketches":solved.sketches,"mates":solved.mates}))
+            };
+            match run(){Ok(v)=>ok_text(v.to_string()),Err(e)=>err_text(format!("sketch_report: {e:#}"))}
+        }
+        "motion" => {
+            let limit = if args["op"] == "audit_skin_fold" || args["op"] == "precut_chain" { 16 } else { 2 };
+            if args.to_string().len() > limit*1024*1024 {return err_text("motion request too large");}
+            let Some(op) = args["op"].as_str() else {
+                return err_text("motion requires a string op");
+            };
+            if op == "capabilities" {
+                return ok_text(character_motion::capabilities().to_string());
+            }
+            if character_motion::supports(op) {
+                return match character_motion::run(&args) {
+                    Ok((report, _)) => ok_text(report),
+                    Err(error) => err_text(format!("motion: {error:#}")),
+                };
+            }
+            if args["op"]=="observe_frames" {
+                return match bluedraft_core::observe_frames::observe(&args) {
+                    Ok(v)=>ok_text(v.to_string()),
+                    Err(e)=>err_text(format!("observe_frames: {e}")),
+                }
+            }
+            if args["op"]=="axial_release" || args["op"]=="support_release" {
+                if args["op"]=="support_release"&&!args["experiment"]["load_offset_m"].is_array(){return err_text("missing load offset");}
+                return match bluedraft_core::release::axial(&args, bluedraft_rig::perform){
+                    Ok(v)=>ok_text(v.to_string()),
+                    Err(e)=>err_text(format!("axial_release: {e}")),
+                }
+            }
+            if args["op"]=="precut_chain" {
+                if args.to_string().len() > 16*1024*1024 {return err_text("cut request exceeds 16 MiB");}
+                return match bluedraft_core::precut::precut_chain(&args) {
+                    Ok(v) => {
+                        let out = v.to_string();
+                        if out.len() > 16*1024*1024 {err_text("cut report exceeds 16 MiB")} else {ok_text(out)}
+                    }
+                    Err(e) => err_text(format!("precut_chain: {e}")),
+                }
+            }
+            if args["op"]=="precut" {
+                return match bluedraft_core::precut::precut(&args){
+                    Ok(v)=>ok_text(v.to_string()),
+                    Err(e)=>err_text(format!("precut: {e}")),
+                }
+            }
+            match bluedraft_rig::perform(&args) {
+                Ok(v) => ok_text(v.to_string()),
+                Err(e) => err_text(format!("motion: {e}")),
+            }
+        }
+        "source_probe" => {
+            let (Some(reference), Some(candidate), Some(options)) =
+                (args["reference"].as_str(), args["candidate"].as_str(), args.get("options"))
+            else { return err_text("reference, candidate and options required"); };
+            if args.as_object().is_none_or(|a| a.len()!=3) || options.to_string().len()>128*1024 {
+                return err_text("invalid source_probe arguments");
+            }
+            match probe_io::run(Path::new(reference), Path::new(candidate), options.clone()) {
+                Ok(report) => ok_text(report.to_string()),
+                Err(e) => err_text(format!("source_probe: {e:#}"))
+            }
         }
         "trace" => {
             let Some(inp) = args.get("input").and_then(|v| v.as_str()) else {
@@ -735,7 +971,7 @@ fn handle_tool_call(session: &mut Session, name: &str, args: &Value) -> Value {
                 }
                 if name == "spatial_verify" {
                     let report = Path::new(arg("interpretation")?);
-                    let spec = toml::from_str(&std::fs::read_to_string(arg("spec")?)?)?;
+                    let spec = parse_blueprint_toml(&std::fs::read_to_string(arg("spec")?)?)?;
                     let model = Path::new(arg("glb")?);
                     let mut result = bluedraft_core::spatial::audit(report, &spec, model)?;
                     if let Some(bundle) = args["held_out"].as_str() {
@@ -1098,6 +1334,7 @@ fn handle_tool_call(session: &mut Session, name: &str, args: &Value) -> Value {
                     .map(DfmProcess::parse)
                     .transpose()?;
                 let opts = FitVarsOptions {
+                    expected_source: args.get("expected_source").map(|v|serde_json::from_value(v.clone())).transpose()?,
                     refs,
                     vars,
                     budget_secs: args
@@ -1167,11 +1404,20 @@ fn handle_tool_call(session: &mut Session, name: &str, args: &Value) -> Value {
                     .ok_or_else(|| anyhow::anyhow!("missing spec"))?;
                 let spec_path = PathBuf::from(spec_str);
                 let mut patch_summary: Option<Value> = None;
+                if let Some(fit)=args.get("fit"){
+                    let raw=std::fs::read_to_string(&spec_path)?;
+                    let bp=parse_blueprint_toml(&raw)?;
+                    let targets:Vec<String>=serde_json::from_value(fit.get("vars").cloned().unwrap_or_else(||json!([])))?;
+                    bluedraft_core::reference_controls::validate_targets(&bp,&targets)?;
+                    if let Some(hash)=fit.get("expected_source"){
+                        anyhow::ensure!(hash.as_str()==Some(bluedraft_core::digest::sha256_hex(raw.as_bytes()).as_str()),"stale source digest");
+                    }
+                }
 
                 if let Some(pobj) = args.get("patch_vars").and_then(Value::as_object) {
                     if !pobj.is_empty() {
                         let raw = std::fs::read_to_string(&spec_path)?;
-                        let bp: BlueprintSpec = toml::from_str(&raw)?;
+                        let bp: BlueprintSpec = parse_blueprint_toml(&raw)?;
                         let mut ov = BTreeMap::new();
                         for (k, v) in pobj {
                             let val = v.as_f64().ok_or_else(|| {
@@ -1179,13 +1425,13 @@ fn handle_tool_call(session: &mut Session, name: &str, args: &Value) -> Value {
                             })?;
                             ov.insert(k.clone(), val);
                         }
-                        let (rep, patched) = try_var_overrides(&bp, &ov)?;
+                        let (rep, _) = try_var_overrides(&bp, &ov)?;
                         anyhow::ensure!(
                             rep.after_passed,
                             "patch_vars failed blueprint constraints (after_fail_count={})",
                             rep.after_fail_count
                         );
-                        std::fs::write(&spec_path, toml::to_string_pretty(&patched)?)?;
+                        bluedraft_core::reference_controls::commit(&spec_path,&raw,&ov)?;
                         patch_summary = Some(serde_json::to_value(&rep)?);
                     }
                 }
@@ -1436,8 +1682,7 @@ fn handle_tool_call(session: &mut Session, name: &str, args: &Value) -> Value {
             ok_text(serde_json::to_string_pretty(&plan).unwrap_or_default())
         }
         "load_solve" => {
-            let spec_str = args.get("spec").and_then(|v| v.as_str());
-            if let Err(e) = session.ensure_loaded(spec_str) {
+            if let Err(e) = session.refresh(args) {
                 return err_text(e);
             }
             let solved = session.solved.as_ref().unwrap();
@@ -1459,9 +1704,10 @@ fn handle_tool_call(session: &mut Session, name: &str, args: &Value) -> Value {
             {
                 if let Some(sp) = &session.spec_path {
                     match solve_recursive(sp) {
-                        Ok(rec) => {
-                            return ok_text(serde_json::to_string_pretty(&rec).unwrap_or_default())
-                        }
+                        Ok(rec) => return match mate_report::recursive(&rec, solved) {
+                            Ok((summary, _)) => ok_text(summary),
+                            Err(e) => err_text(format!("solve_recursive: {e}")),
+                        },
                         Err(e) => return err_text(format!("solve_recursive: {e}")),
                     }
                 }
@@ -1500,17 +1746,16 @@ fn handle_tool_call(session: &mut Session, name: &str, args: &Value) -> Value {
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
             match try_var_overrides(session.spec.as_ref().unwrap(), &overrides) {
-                Ok((rep, patched)) => {
+                Ok((rep, _)) => {
                     if commit {
-                        if let Ok(solved) = solve_blueprint(&patched) {
-                            if let Some(p) = &session.spec_path {
-                                if let Ok(s) = toml::to_string_pretty(&patched) {
-                                    let _ = std::fs::write(p, s);
-                                }
-                            }
-                            session.spec = Some(patched);
-                            session.solved = Some(solved);
-                        }
+                        let save=||->anyhow::Result<()> {
+                            let path=session.spec_path.as_deref().ok_or_else(||anyhow::anyhow!("no source"))?;
+                            let raw=std::fs::read_to_string(path)?;
+                            anyhow::ensure!(session.loaded_digest.as_deref()==Some(bluedraft_core::digest::sha256_hex(raw.as_bytes()).as_str()),"stale blueprint");
+                            bluedraft_core::reference_controls::commit(path,&raw,&overrides)
+                        };
+                        if let Err(e)=save(){return err_text(format!("try_patch: {e:#}"))}
+                        if let Err(e)=session.refresh(&json!({})){return err_text(e)}
                     }
                     ok_text(serde_json::to_string_pretty(&rep).unwrap_or_default())
                 }
@@ -1921,13 +2166,17 @@ fn handle_tool_call(session: &mut Session, name: &str, args: &Value) -> Value {
             }
         }
         "verify" => {
-            if let Err(e) = session.ensure_loaded(args.get("spec").and_then(|v| v.as_str())) {
+            if let Err(e) = session.refresh(args) {
                 return err_text(e);
             }
             let Some(glb) = args.get("glb").and_then(|v| v.as_str()) else {
                 return err_text("missing `glb`");
             };
-            let mode = args.get("mode").and_then(|v| v.as_str()).unwrap_or("both");
+            let mode = match args.get("mode") {
+                None => "both",
+                Some(Value::String(s)) if matches!(s.as_str(), "geo" | "tex" | "both") => s.as_str(),
+                _ => return err_text("verify mode must be geo, tex or both"),
+            };
             let steps = args
                 .get("sweep_steps")
                 .and_then(|v| v.as_u64())
@@ -1937,9 +2186,10 @@ fn handle_tool_call(session: &mut Session, name: &str, args: &Value) -> Value {
             let mut out = serde_json::Map::new();
             if mode == "geo" || mode == "both" {
                 match verify_geometry(Path::new(glb), solved, &[], None, steps) {
-                    Ok(g) => {
-                        out.insert("geo".to_string(), serde_json::to_value(g).unwrap());
-                    }
+                    Ok(g) => match mate_report::geometry(solved, &g) {
+                        Ok(report) => { out.insert("geo".to_string(), report); }
+                        Err(e) => return err_text(format!("verify_geo: {e}")),
+                    },
                     Err(e) => return err_text(format!("verify_geo: {e}")),
                 }
             }

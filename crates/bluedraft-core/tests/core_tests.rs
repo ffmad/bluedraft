@@ -143,6 +143,7 @@ fn make_box_spec() -> BlueprintSpec {
         ],
         material_rules: Vec::new(),
         contours: BTreeMap::new(),
+        sketches: Vec::new(),
         sim: None,
         build: None,
         lighting: None,
@@ -150,6 +151,7 @@ fn make_box_spec() -> BlueprintSpec {
         zones: Vec::new(),
         coat: None,
         layout: None,
+        mechanics: None,
     }
 }
 

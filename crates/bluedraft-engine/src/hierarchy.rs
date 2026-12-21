@@ -67,7 +67,8 @@ pub fn load_spec_file(path: &Path) -> Result<BlueprintSpec> {
     if path.extension().and_then(|s| s.to_str()) == Some("json") {
         Ok(serde_json::from_str(&raw)?)
     } else {
-        Ok(toml::from_str(&raw)?)
+        crate::schema::parse_blueprint_toml(&raw)
+            .with_context(|| format!("parsing blueprint {:?}", path))
     }
 }
 
@@ -287,6 +288,7 @@ pub fn spawn_child_blueprint(
         }],
         material_rules: Vec::new(),
         contours: BTreeMap::new(),
+        sketches: Vec::new(),
         sim: None,
         build: None,
         lighting: None,
@@ -294,6 +296,7 @@ pub fn spawn_child_blueprint(
         zones: Vec::new(),
         coat: None,
         layout: None,
+        mechanics: None,
     };
 
     // Prepare updated parent spec pointing at child
@@ -621,11 +624,16 @@ pub fn solve_blueprint_tree_at_depth(
     let mut rolled_parts = Vec::new();
     let mut expanded_slots = BTreeMap::new();
     let mut rolled_joints = Vec::new();
+    let mut rolled_mates = Vec::new();
+    let mut rolled_mate_constraints = Vec::new();
+    let mut child_spec_hashes: Vec<(String, String, bool)> = Vec::new();
     let mut rolled_sim = root_solved.sim.clone().unwrap_or_default();
     let mut existing_part_ids: BTreeSet<String> =
         root_solved.parts.iter().map(|p| p.id.clone()).collect();
     let mut existing_joint_ids: BTreeSet<String> =
         root_solved.joints.iter().map(|j| j.id.clone()).collect();
+    let mut existing_mate_ids: BTreeSet<String> =
+        root_solved.mates.iter().map(|m| m.id.clone()).collect();
 
     let base_dir = root_path.parent().unwrap_or(Path::new("."));
     let allow_depth_1 = max_depth.map(|md| 0 < md).unwrap_or(true);
@@ -643,6 +651,42 @@ pub fn solve_blueprint_tree_at_depth(
             // Depth-capped: turn this expanded slot into a clean Proxy stand-in for L0 builds!
             root_solved.parts[idx].detail_level = DetailLevel::Proxy;
             root_solved.parts[idx].mesh_patterns = vec![part_snapshot.id.clone()];
+            child_spec_hashes.push((
+                part_snapshot.instance_path.clone(),
+                format!("depth_limited:{sub_rel}"),
+                true,
+            ));
+            // Fail closed if the capped expanded child declares typed mates or is unavailable!
+            let child_path = base_dir.join(sub_rel);
+            let child_has_mates = if child_path.is_file() {
+                load_spec_file(&child_path)
+                    .map(|cs| {
+                        cs.constraints.iter().any(|c| {
+                            matches!(
+                                c,
+                                ConstraintSpec::PegSocket(_) | ConstraintSpec::SeatFace(_)
+                            )
+                        })
+                    })
+                    .unwrap_or(true)
+            } else {
+                true
+            };
+            let root_mate_touches_slot = root_solved
+                .mates
+                .iter()
+                .any(|m| m.receiver_ids.iter().any(|r| r == &part_snapshot.id));
+            if child_has_mates || root_mate_touches_slot {
+                let cidx = root_solved.constraints.len() + rolled_mate_constraints.len();
+                let (cr, pm) = crate::mates::make_depth_limited_proxy_mate(
+                    &part_snapshot.id,
+                    sub_rel,
+                    root_units,
+                    cidx,
+                );
+                rolled_mate_constraints.push(cr);
+                rolled_mates.push(pm);
+            }
             continue;
         }
         let child_path = base_dir.join(sub_rel);
@@ -663,10 +707,17 @@ pub fn solve_blueprint_tree_at_depth(
             &mut visited,
             &mut existing_part_ids,
             &mut existing_joint_ids,
+            &mut existing_mate_ids,
             &mut rolled_parts,
             &mut rolled_joints,
+            &mut root_solved.sweep_requirements,
+            &mut rolled_mates,
+            &mut rolled_mate_constraints,
+            root_solved.constraints.len(),
+            &mut child_spec_hashes,
             &mut rolled_sim,
             &mut expanded_slots,
+            &mut root_solved.mesh_material_classes,
         )?;
         // Retain the slot as an addressable envelope, without counting both
         // the proxy estimate and the parts that have replaced it.
@@ -676,6 +727,22 @@ pub fn solve_blueprint_tree_at_depth(
     let root_count = root_solved.parts.len();
     root_solved.parts.extend(rolled_parts);
     root_solved.joints.extend(rolled_joints);
+    if !rolled_mates.is_empty() {
+        root_solved.mates.extend(rolled_mates);
+    }
+    if !rolled_mate_constraints.is_empty() {
+        root_solved.constraints.extend(rolled_mate_constraints);
+        root_solved.fail_count = root_solved.constraints.iter().filter(|c| !c.passed).count();
+        root_solved.passed = root_solved.fail_count == 0;
+    }
+    // Bind root `spec_hash` to the full ordered child spec tree whenever typed mates are
+    // present (including root-only mates with expanded obstacle children), while keeping
+    // mate-free legacy hierarchies byte-identical.
+    if !root_solved.mates.is_empty() && !child_spec_hashes.is_empty() {
+        child_spec_hashes.sort();
+        root_solved.spec_hash =
+            combine_hierarchy_spec_hash(&root_solved.spec_hash, &child_spec_hashes);
+    }
     if !expanded_slots.is_empty() {
         // Motion of a slot carries every leaf in that instance. Resolve the
         // IDs only for the mass calculation, preserving authored joint links.
@@ -723,10 +790,17 @@ fn rollup_child_node(
     visited: &mut BTreeSet<PathBuf>,
     existing_part_ids: &mut BTreeSet<String>,
     existing_joint_ids: &mut BTreeSet<String>,
+    existing_mate_ids: &mut BTreeSet<String>,
     out_parts: &mut Vec<crate::solve::SolvedPart>,
     out_joints: &mut Vec<crate::solve::SolvedJoint>,
+    out_sweeps: &mut Vec<crate::solve::SweepRequirement>,
+    out_mates: &mut Vec<crate::mates::SolvedMate>,
+    out_mate_constraints: &mut Vec<crate::solve::ConstraintResult>,
+    root_constraint_base: usize,
+    out_child_spec_hashes: &mut Vec<(String, String, bool)>,
     out_sim: &mut crate::schema::SimSpec,
     expanded_slots: &mut BTreeMap<String, std::ops::Range<usize>>,
+    out_mesh_classes: &mut BTreeMap<String, crate::schema::MaterialClass>,
 ) -> Result<()> {
     let first_leaf = out_parts.len();
     let canon = std::fs::canonicalize(child_path).unwrap_or_else(|_| child_path.to_path_buf());
@@ -737,6 +811,11 @@ fn rollup_child_node(
     *active_max_depth = (*active_max_depth).max(current_depth);
     let child_spec = load_spec_file(child_path)?;
     let child_solved = solve_blueprint(&child_spec)?;
+    out_child_spec_hashes.push((
+        parent_part.instance_path.clone(),
+        child_solved.spec_hash.clone(),
+        false,
+    ));
     let unit_scale = child_solved.units.to_meters() / root_units.to_meters();
 
     let slot_origin_local = DVec3::new(
@@ -767,6 +846,10 @@ fn rollup_child_node(
     // 1. Roll up child leaf parts (world-transformed) & recurse into actively-expanded L2+ children
     let child_dir = child_path.parent().unwrap_or(Path::new("."));
     let allow_deeper = max_depth.map(|md| current_depth < md).unwrap_or(true);
+    let scope_prefix = scope.replace('/', "__");
+    for (mesh_id, mc) in &child_solved.mesh_material_classes {
+        out_mesh_classes.insert(format!("{scope_prefix}__{mesh_id}"), *mc);
+    }
     for cp in &child_solved.parts {
         let mut wp = cp.clone();
         wp.instance_path = format!("{scope}/{}", cp.id);
@@ -798,12 +881,52 @@ fn rollup_child_node(
                             visited,
                             existing_part_ids,
                             existing_joint_ids,
+                            existing_mate_ids,
                             out_parts,
                             out_joints,
+                            out_sweeps,
+                            out_mates,
+                            out_mate_constraints,
+                            root_constraint_base,
+                            out_child_spec_hashes,
                             out_sim,
                             expanded_slots,
+                            out_mesh_classes,
                         )?;
                         continue;
+                    }
+                } else {
+                    // Nested child depth-capped: record in spec-tree hash and fail closed if it contains typed mates
+                    out_child_spec_hashes.push((
+                        wp.instance_path.clone(),
+                        format!("depth_limited:{nested_rel}"),
+                        true,
+                    ));
+                    let nested_path = child_dir.join(nested_rel);
+                    let nested_has_mates = if nested_path.is_file() {
+                        load_spec_file(&nested_path)
+                            .map(|cs| {
+                                cs.constraints.iter().any(|c| {
+                                    matches!(
+                                        c,
+                                        ConstraintSpec::PegSocket(_) | ConstraintSpec::SeatFace(_)
+                                    )
+                                })
+                            })
+                            .unwrap_or(true)
+                    } else {
+                        true
+                    };
+                    if nested_has_mates {
+                        let cidx = root_constraint_base + out_mate_constraints.len();
+                        let (cr, pm) = crate::mates::make_depth_limited_proxy_mate(
+                            &wp.id,
+                            nested_rel,
+                            root_units,
+                            cidx,
+                        );
+                        out_mate_constraints.push(cr);
+                        out_mates.push(pm);
                     }
                 }
             }
@@ -841,7 +964,55 @@ fn rollup_child_node(
         out_parts.push(wp);
     }
 
-    // 2. Roll up child joints (transform pivot & axis into root world coordinates!)
+    // 2. Roll up child joints & typed mates (transform pivot/axis/datum/units ONCE into root world!)
+    for cm in &child_solved.mates {
+        let cidx = root_constraint_base + out_mate_constraints.len();
+        let wm = crate::mates::transform_mate_for_hierarchy(
+            cm,
+            scope,
+            child_world_t,
+            child_world_q,
+            child_world_s,
+            root_units,
+            cidx,
+            &map_part,
+            existing_mate_ids,
+        );
+        let child_cr = child_solved
+            .constraints
+            .get(cm.constraint_index)
+            .cloned()
+            .unwrap_or_else(|| crate::solve::ConstraintResult {
+                index: cidx,
+                kind: wm.kind.clone(),
+                summary: format!("{}({})", wm.kind, wm.id),
+                passed: wm.passed,
+                margin: (wm.signed_margin_bp * 1000.0).round() / 1000.0,
+                detail: if wm.passed {
+                    "ok".to_string()
+                } else {
+                    format!("failed [{}]", wm.failure_codes.join(", "))
+                },
+                suggestion: None,
+            });
+        out_mate_constraints.push(crate::solve::ConstraintResult {
+            index: cidx,
+            kind: child_cr.kind,
+            summary: format!("{} ({})", child_cr.summary, wm.id),
+            passed: wm.passed,
+            margin: (wm.signed_margin_bp * 1000.0).round() / 1000.0,
+            detail: child_cr.detail,
+            suggestion: child_cr.suggestion,
+        });
+        out_mates.push(wm);
+    }
+    for rule in &child_solved.sweep_requirements {
+        out_sweeps.push(crate::solve::SweepRequirement {
+            joint: map_joint(&rule.joint),
+            obstacles: rule.obstacles.iter().map(map_part).collect(),
+            min_gap: rule.min_gap * unit_scale,
+        });
+    }
     for cj in &child_solved.joints {
         let mut wj = cj.clone();
         wj.id = map_joint(&cj.id);
@@ -867,6 +1038,7 @@ fn rollup_child_node(
         wj.pivot = wpiv.to_array();
         wj.axis = [round5(waxis.x), round5(waxis.y), round5(waxis.z)];
         wj.lift = cj.lift * unit_scale;
+        wj.min_clearance = cj.min_clearance * unit_scale;
         if let Some(ppr) = cj.pitch_per_rev {
             wj.pitch_per_rev = Some(ppr * unit_scale);
         }
@@ -927,6 +1099,30 @@ fn rollup_child_node(
     expanded_slots.insert(parent_part.id.clone(), first_leaf..out_parts.len());
     visited.remove(&canon);
     Ok(())
+}
+
+fn combine_hierarchy_spec_hash(
+    root_spec_hash: &str,
+    child_spec_hashes: &[(String, String, bool)],
+) -> String {
+    // Deterministic 64-bit FNV-1a combining root spec_hash with the full sorted child spec tree.
+    let mut h: u64 = 0xcbf29ce484222325;
+    let mut feed = |bytes: &[u8]| {
+        for &b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+    };
+    feed(b"bd_hierarchy_spec_tree_v1\0");
+    feed(root_spec_hash.as_bytes());
+    for (scope, chash, depth_limited) in child_spec_hashes {
+        feed(b"\0");
+        feed(scope.as_bytes());
+        feed(b"=");
+        feed(chash.as_bytes());
+        feed(if *depth_limited { b":dl" } else { b":ex" });
+    }
+    format!("{h:016x}")
 }
 
 /// Pure-Rust binary glTF 2.0 Russian-doll scene assembler:
@@ -1358,7 +1554,23 @@ fn merge_child_glb_into_root(
         }
     }
 
-    // 6. nodes (prefix node names with `part_id__` if not already containing part_id so parent globs match!)
+/// Qualify a child mesh/node or decal owner name with `{part_id}__` unless it already carries
+/// that exact `{part_id}__` prefix (case-insensitive). Uses the identical rule for both nodes
+/// and decal anchors so names containing `part_id` as a substring (e.g. `coffee` + `coffee_cup`)
+/// never leave decal anchors unqualified against `coffee__coffee_cup`.
+fn qualify_child_instance_name(part_id: &str, orig_name: &str) -> String {
+    let prefix = format!("{part_id}__");
+    if orig_name
+        .to_ascii_lowercase()
+        .starts_with(&prefix.to_ascii_lowercase())
+    {
+        orig_name.to_string()
+    } else {
+        format!("{prefix}{orig_name}")
+    }
+}
+
+    // 6. nodes (prefix node names with `part_id__` unless already carrying that exact prefix)
     let mut nodes_added = 0usize;
     if let Some(arr) = child.get("nodes").and_then(|v| v.as_array()) {
         for nd in arr {
@@ -1369,14 +1581,7 @@ fn merge_child_glb_into_root(
                     .and_then(|v| v.as_str())
                     .unwrap_or("node")
                     .to_string();
-                let new_name = if orig_name
-                    .to_ascii_lowercase()
-                    .starts_with(&format!("{}__", part_id.to_ascii_lowercase()))
-                {
-                    orig_name
-                } else {
-                    format!("{part_id}__{orig_name}")
-                };
+                let new_name = qualify_child_instance_name(part_id, &orig_name);
                 obj.insert("name".to_string(), json!(new_name));
                 if let Some(mi) = obj.get("mesh").and_then(|v| v.as_u64()) {
                     obj.insert("mesh".to_string(), json!(mi as usize + mesh_off));
@@ -1475,20 +1680,13 @@ fn merge_child_glb_into_root(
                         d[vec_k] = json!([wv.x, wv.y, wv.z]);
                     }
                 }
-                // Auto-prefix child decal target `part` to match assembled node naming!
+                // Auto-prefix child decal target `part` using the exact same instance remap as nodes!
                 if let Some(orig_part) = d
                     .get("part")
                     .and_then(|v| v.as_str())
                     .map(|s| s.to_string())
                 {
-                    let prefixed = if orig_part
-                        .to_ascii_lowercase()
-                        .contains(&part_id.to_ascii_lowercase())
-                    {
-                        orig_part
-                    } else {
-                        format!("{part_id}__{orig_part}")
-                    };
+                    let prefixed = qualify_child_instance_name(part_id, &orig_part);
                     d["part"] = json!(prefixed);
                 }
                 r_arr.push(d);
@@ -2117,4 +2315,104 @@ pub fn write_project_preview(bp: &SolvedBlueprint, output: &Path) -> Result<()> 
         bail!("no visible leaves")
     }
     write_glb_raw(output, &mut root, &mut buf)
+}
+
+#[cfg(test)]
+mod decal_remap_tests {
+    use super::*;
+
+    fn minimal_child_with_decal(node_name: &str, decal_name: &str) -> (serde_json::Value, Vec<u8>) {
+        let child = json!({
+            "asset": {
+                "version": "2.0",
+                "extras": {
+                    "sculta_decals": [{
+                        "name": decal_name,
+                        "part": node_name,
+                        "origin": [0.0, 0.02, -0.03],
+                        "normal": [0.0, 0.0, -1.0],
+                        "right": [1.0, 0.0, 0.0],
+                        "up": [0.0, 1.0, 0.0],
+                        "size": [0.06, 0.03, 0.02]
+                    }]
+                }
+            },
+            "scene": 0,
+            "scenes": [{ "nodes": [0] }],
+            "nodes": [{ "name": node_name }],
+            "meshes": [],
+            "materials": [],
+            "accessors": [],
+            "bufferViews": [],
+            "buffers": []
+        });
+        (child, Vec::new())
+    }
+
+    #[test]
+    fn child_decal_prefix_matches_node_prefix_even_when_mesh_name_contains_part_id() {
+        let mut root = json!({"asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[]}]});
+        ensure_glb_arrays(&mut root);
+        let mut root_bin = Vec::new();
+        let (child, child_bin) = minimal_child_with_decal("coffee_cup", "cup_brand_strip");
+
+        merge_child_glb_into_root(
+            &mut root,
+            &mut root_bin,
+            &child,
+            &child_bin,
+            "coffee",
+            DVec3::ZERO,
+            DQuat::IDENTITY,
+            [1.0, 1.0, 1.0],
+        )
+        .unwrap();
+
+        let node_names: Vec<&str> = root["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|n| n["name"].as_str())
+            .collect();
+        assert!(
+            node_names.contains(&"coffee__coffee_cup"),
+            "expected coffee__coffee_cup node, got {node_names:?}"
+        );
+        let decals = root["asset"]["extras"]["sculta_decals"].as_array().unwrap();
+        assert_eq!(decals.len(), 1);
+        assert_eq!(
+            decals[0]["part"].as_str(),
+            Some("coffee__coffee_cup"),
+            "decal target must match node prefix even when mesh name contains part_id"
+        );
+    }
+
+    #[test]
+    fn two_sibling_cups_receive_distinct_qualified_node_and_decal_targets() {
+        let mut root = json!({"asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[]}]});
+        ensure_glb_arrays(&mut root);
+        let mut root_bin = Vec::new();
+        let (child, child_bin) = minimal_child_with_decal("coffee_cup", "cup_brand_strip");
+
+        for (part_id, x) in [("coffee_left", -0.1), ("coffee_right", 0.1)] {
+            merge_child_glb_into_root(
+                &mut root,
+                &mut root_bin,
+                &child,
+                &child_bin,
+                part_id,
+                DVec3::new(x, 0.0, 0.0),
+                DQuat::IDENTITY,
+                [1.0, 1.0, 1.0],
+            )
+            .unwrap();
+        }
+
+        let decals = root["asset"]["extras"]["sculta_decals"].as_array().unwrap();
+        let parts: Vec<&str> = decals
+            .iter()
+            .filter_map(|d| d["part"].as_str())
+            .collect();
+        assert_eq!(parts, vec!["coffee_left__coffee_cup", "coffee_right__coffee_cup"]);
+    }
 }

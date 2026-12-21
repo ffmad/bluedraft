@@ -1,0 +1,15 @@
+[package]
+name = "bluedraft-mechanics"
+description = "Blueprint motion groups, inverse kinematics and particle constraints"
+edition.workspace = true
+version.workspace = true
+license-file.workspace = true
+repository.workspace = true
+readme.workspace = true
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+serde_json.workspace = true
+glam.workspace = true

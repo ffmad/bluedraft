@@ -411,6 +411,8 @@ pub struct SolvedZone {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SolvedBlueprint {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mechanics: Option<serde_json::Value>,
     pub spec_hash: String,
     pub name: String,
     pub category: String,
@@ -424,6 +426,10 @@ pub struct SolvedBlueprint {
     pub joints: Vec<SolvedJoint>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sequences: Vec<SequenceSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sweep_requirements: Vec<SweepRequirement>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mates: Vec<crate::mates::SolvedMate>,
     pub constraints: Vec<ConstraintResult>,
     pub mass_balance: MassBalanceReport,
     pub passed: bool,
@@ -431,6 +437,8 @@ pub struct SolvedBlueprint {
     pub solver_iterations: usize,
     #[serde(default)]
     pub contours: BTreeMap<String, Vec<[f64; 2]>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sketches: Vec<crate::sketch::SolvedSketch>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sim: Option<SimSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -447,6 +455,10 @@ pub struct SolvedBlueprint {
     /// Optional `--max-depth` ceiling applied when solving this tree (`None` = honor each part's own `detail_level`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_depth_applied: Option<u32>,
+    /// Per-solid declared `MaterialClass` preserved when `[layout] merge_layers = true`
+    /// collapses multi-material layout solids into one layer `PartSpec`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub mesh_material_classes: BTreeMap<String, MaterialClass>,
 }
 
 /// Solve a `BlueprintSpec` deterministically:
@@ -563,7 +575,66 @@ fn evaluate_once(
         .as_ref()
         .map(|layout| layout.expand(spec, &mut vars))
         .transpose()?;
-    let spec = expanded.as_ref().unwrap_or(spec);
+    let (spec, mesh_material_classes) = match expanded.as_ref() {
+        Some((exp_spec, classes)) => (exp_spec, classes.clone()),
+        None => (spec, BTreeMap::new()),
+    };
+
+    // Solve declarative 2D sketches upstream BEFORE parts/mates so solved geometric
+    // dimensions (e.g. tangent-solved bore diameter `sketch_<sk>_<circle>_d`) can
+    // causally drive parts and typed static mates!
+    let mut solved_contours = spec.contours.clone();
+    let mut solved_sketches = Vec::with_capacity(spec.sketches.len());
+    let mut sketch_var_keys: BTreeSet<String> = BTreeSet::new();
+    let mut var_provenance = provenance.clone();
+    for sk in &spec.sketches {
+        let s = crate::sketch::solve_sketch(sk, &vars)?;
+        if s.status == "over_constrained" || s.status == "invalid_geometry" {
+            let details: Vec<String> = s
+                .offending_constraints
+                .iter()
+                .take(4)
+                .map(|o| format!("{} (res={:.3e})", o.label, o.residual))
+                .collect();
+            bail!(
+                "Sketch '{}' failed ({}, max_residual={:.3e}): {}",
+                s.id,
+                s.status,
+                s.max_residual,
+                details.join(", ")
+            );
+        }
+        if !s.contour.is_empty() {
+            solved_contours.insert(s.id.clone(), s.contour.clone());
+        }
+        let sk_id = sanitize_sketch_ident(&s.id);
+        let mut inject = |k: String, v: f64| {
+            if v.is_finite() && !spec.vars.contains_key(&k) {
+                vars.insert(k.clone(), v);
+                var_provenance.insert(k.clone(), Provenance::Solved);
+                sketch_var_keys.insert(k);
+            }
+        };
+        inject(format!("sketch_{sk_id}_outer_area"), s.outer_area);
+        inject(format!("sketch_{sk_id}_net_area"), s.net_area);
+        for c in &s.circles {
+            let cid = sanitize_sketch_ident(&c.id);
+            inject(format!("sketch_{sk_id}_{cid}_r"), c.radius);
+            inject(format!("sketch_{sk_id}_{cid}_d"), c.radius * 2.0);
+            inject(format!("sketch_{sk_id}_{cid}_cx"), c.cx);
+            inject(format!("sketch_{sk_id}_{cid}_cy"), c.cy);
+        }
+        for pt in &s.points {
+            let pid = sanitize_sketch_ident(&pt.id);
+            inject(format!("sketch_{sk_id}_{pid}_x"), pt.x);
+            inject(format!("sketch_{sk_id}_{pid}_y"), pt.y);
+        }
+        for l in &s.lines {
+            let lid = sanitize_sketch_ident(&l.id);
+            inject(format!("sketch_{sk_id}_{lid}_len"), l.length);
+        }
+        solved_sketches.push(s);
+    }
 
     let eval_e = |e: &ExprOrNum, ctx_label: &str| -> Result<f64> {
         match e {
@@ -791,7 +862,10 @@ fn evaluate_once(
                 eval_e(&j.pivot[2], &format!("joint.{}.pivot[2]", j.id))?,
             ],
             axis: j.axis,
-            range: j.range,
+            range: [
+                eval_e(&j.range[0], &format!("joint.{}.range[0]", j.id))?,
+                eval_e(&j.range[1], &format!("joint.{}.range[1]", j.id))?,
+            ],
             initial: j.initial,
             lift,
             pitch_per_rev: j.pitch_per_rev,
@@ -814,11 +888,15 @@ fn evaluate_once(
     let mass_balance = compute_mass_balance(&parts, &joints, &envelope);
 
     // Evaluate all declared constraints
+    let mut sweep_requirements = Vec::new();
+    let mut mates = Vec::new();
+    let mut seen_mate_ids = BTreeSet::new();
     let mut constraints = Vec::with_capacity(spec.constraints.len());
     for (idx, c) in spec.constraints.iter().enumerate() {
         let res = eval_constraint(
             idx,
             c,
+            spec.meta.units,
             &vars,
             &envelope,
             &parts,
@@ -827,6 +905,9 @@ fn evaluate_once(
             &port_by_id,
             &joints,
             &joint_by_id,
+            &mut sweep_requirements,
+            &mut mates,
+            &mut seen_mate_ids,
         )?;
         constraints.push(res);
     }
@@ -930,32 +1011,59 @@ fn evaluate_once(
         });
     }
 
+    let mut resolved_sequences = Vec::with_capacity(spec.sequences.len());
+    for seq in &spec.sequences {
+        let mut s = seq.clone();
+        for (si, st) in s.steps.iter_mut().enumerate() {
+            if let Some(end_s) = st.end_s {
+                st.duration_s = (end_s - st.start_s).max(0.01);
+            }
+            if let Some(ref f) = st.from {
+                st.from = Some(ExprOrNum::Num(eval_e(
+                    f,
+                    &format!("sequence.{}.steps[{si}].from", seq.id),
+                )?));
+            }
+            if let Some(ref t) = st.to {
+                st.to = Some(ExprOrNum::Num(eval_e(
+                    t,
+                    &format!("sequence.{}.steps[{si}].to", seq.id),
+                )?));
+            }
+        }
+        resolved_sequences.push(s);
+    }
+
     let fail_count = constraints.iter().filter(|c| !c.passed).count();
     // Dotted layout anchors are available during evaluation, but must not
     // appear as editable variables or invalid Sculta assignment targets.
     if expanded.is_some() {
-        vars.retain(|key, _| spec.vars.contains_key(key));
+        vars.retain(|key, _| spec.vars.contains_key(key) || sketch_var_keys.contains(key));
     }
 
-    Ok(SolvedBlueprint {
+    let solved = SolvedBlueprint {
+        mechanics: spec.mechanics.clone(),
         spec_hash: hash,
         name: spec.meta.name.clone(),
         category: spec.meta.category.clone(),
         units: spec.meta.units,
         description: spec.meta.description.clone(),
         vars,
-        var_provenance: provenance.clone(),
+        var_provenance,
         envelope,
         ports,
         parts,
         joints,
-        sequences: spec.sequences.clone(),
+        sequences: resolved_sequences,
         constraints,
+        sweep_requirements,
+        mates,
         mass_balance,
         passed: fail_count == 0,
         fail_count,
         solver_iterations,
-        contours: spec.contours.clone(),
+        contours: solved_contours,
+        sketches: solved_sketches,
         sim: spec.sim.clone().filter(|s| !s.is_empty()),
         lighting: spec.lighting.clone().filter(|l| !l.is_empty()),
         landmarks,
@@ -963,7 +1071,20 @@ fn evaluate_once(
         coat: spec.coat.clone(),
         active_max_depth: 0,
         max_depth_applied: None,
-    })
+        mesh_material_classes,
+    };
+    if solved.mechanics.is_some() {
+        // Validate against the evaluated part ids, including layout-generated parts.
+        bluedraft_mechanics::infer(&serde_json::to_vec(&solved)?)
+            .map_err(|e| anyhow!("Invalid mechanics: {e}"))?;
+    }
+    Ok(solved)
+}
+
+fn sanitize_sketch_ident(raw: &str) -> String {
+    raw.chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect()
 }
 
 fn eval_var_dag(
@@ -1036,6 +1157,7 @@ fn eval_var_dag(
 fn eval_constraint(
     idx: usize,
     c: &ConstraintSpec,
+    bp_units: Units,
     vars: &BTreeMap<String, f64>,
     envelope: &SolvedEnvelope,
     parts: &[SolvedPart],
@@ -1044,6 +1166,9 @@ fn eval_constraint(
     port_map: &BTreeMap<String, usize>,
     joints: &[SolvedJoint],
     joint_map: &BTreeMap<String, usize>,
+    sweeps: &mut Vec<SweepRequirement>,
+    mates: &mut Vec<crate::mates::SolvedMate>,
+    seen_mate_ids: &mut BTreeSet<String>,
 ) -> Result<ConstraintResult> {
     let eval_opt = |e: &Option<ExprOrNum>, default: f64| -> Result<f64> {
         match e {
@@ -1243,8 +1368,23 @@ fn eval_constraint(
                     .map(|p| p.id.clone())
                     .collect()
             };
-            let (worst_dist, worst_val, worst_pair) =
-                evaluate_joint_sweep(j, &obs_ids, parts, part_map, n_steps);
+            for id in &obs_ids {
+                if !part_map.contains_key(id) {
+                    bail!("unknown sweep obstacle {id:?}");
+                }
+            }
+            let sweep = analyze_sweep(j, &obs_ids, parts, part_map, n_steps, req);
+            let coverage = if sweep.sampled {
+                "sampled"
+            } else {
+                "continuous boxes"
+            };
+            let (worst_dist, worst_val, worst_pair) = (sweep.gap, sweep.state, sweep.pair);
+            sweeps.push(SweepRequirement {
+                joint: joint.clone(),
+                obstacles: obs_ids,
+                min_gap: req,
+            });
             let signed_margin = worst_dist - req;
             let passed = signed_margin >= -1e-6;
             Ok(ConstraintResult {
@@ -1257,7 +1397,7 @@ fn eval_constraint(
                 passed,
                 margin: round3(signed_margin),
                 detail: format!(
-                    "min swept clearance {worst_dist:.2} at state {worst_val:.1} ({worst_pair})"
+                    "min swept clearance {worst_dist:.2} at state {worst_val:.1} ({worst_pair}, {coverage})"
                 ),
                 suggestion: if passed {
                     None
@@ -1391,6 +1531,36 @@ fn eval_constraint(
                 },
             })
         }
+        ConstraintSpec::PegSocket(mate_spec) => {
+            let (cr, sm) = crate::mates::eval_peg_socket(
+                idx,
+                mate_spec,
+                bp_units,
+                vars,
+                parts,
+                part_map,
+                ports,
+                port_map,
+                seen_mate_ids,
+            )?;
+            mates.push(sm);
+            Ok(cr)
+        }
+        ConstraintSpec::SeatFace(mate_spec) => {
+            let (cr, sm) = crate::mates::eval_seat_face(
+                idx,
+                mate_spec,
+                bp_units,
+                vars,
+                parts,
+                part_map,
+                ports,
+                port_map,
+                seen_mate_ids,
+            )?;
+            mates.push(sm);
+            Ok(cr)
+        }
     }
 }
 
@@ -1413,6 +1583,159 @@ fn part_signed_distance(a: &SolvedPart, b: &SolvedPart) -> f64 {
     best
 }
 
+/// A requested margin survives compilation independently of the sampled motion report.
+/// Obstacles are the resolved part IDs, including any explicit per-constraint overrides.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SweepRequirement {
+    pub joint: String,
+    pub obstacles: Vec<String>,
+    pub min_gap: f64,
+}
+
+struct SweepAnalysis {
+    gap: f64,
+    state: f64,
+    pair: String,
+    safe_until: Option<f64>,
+    first_limit: Option<String>,
+    sampled: bool,
+}
+
+// For a straight axial slide only one of the three box separations changes.
+// The Euclidean gap (and the signed overlap) is monotone in that separation.
+// Check the raw axis, as e.g. normalize([0, 0, 49]) can be one ULP short of one.
+fn axial_pair(
+    j: &SolvedJoint,
+    a: &SolvedPart,
+    b: &SolvedPart,
+    req: f64,
+) -> Option<(f64, f64, Option<f64>)> {
+    let eligible =
+        |p: &SolvedPart| p.shape == ShapeKind::Box && p.rot_deg == [0.; 3] && p.corner_radius == 0.;
+    if j.kind != JointKind::Slide
+        || !eligible(a)
+        || !eligible(b)
+        || j.axis.iter().filter(|&&v| v != 0.).count() != 1
+        || !DVec3::from_array(j.axis).length_squared().is_normal()
+    {
+        return None;
+    }
+    let velocity = j.delta_at(1.).0;
+    let center = DVec3::from_array(a.pos);
+    let [start, end] = j.range;
+    let closest = ((DVec3::from_array(b.pos) - center).dot(velocity) / velocity.length_squared())
+        .clamp(start.min(end), start.max(end));
+    let gap = |s: f64| {
+        Aabb::from_center_size(center + velocity * s, DVec3::from_array(a.size))
+            .signed_distance(&b.aabb)
+    };
+    let worst = gap(closest);
+    // Keep the safe side of the boundary even for reverse travel and corner approach.
+    let safe = if worst >= req {
+        Some(end)
+    } else if gap(start) < req {
+        None
+    } else {
+        let (mut lo, mut hi) = (start, closest);
+        for _ in 0..52 {
+            let mid = (lo + hi) * 0.5;
+            if gap(mid) >= req {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        Some(lo)
+    };
+    Some((worst, closest, safe))
+}
+
+fn analyze_sweep(
+    j: &SolvedJoint,
+    obstacles: &[String],
+    parts: &[SolvedPart],
+    ids: &BTreeMap<String, usize>,
+    steps: usize,
+    req: f64,
+) -> SweepAnalysis {
+    let [start, end] = j.range;
+    let mut r = SweepAnalysis {
+        gap: f64::INFINITY,
+        state: start,
+        pair: "none".into(),
+        safe_until: Some(end),
+        first_limit: None,
+        sampled: false,
+    };
+    for mid in &j.part_ids {
+        let Some(&mi) = ids.get(mid) else { continue };
+        let a = &parts[mi];
+        let mut fallback = Vec::new();
+        for oid in obstacles {
+            if j.part_ids.contains(oid) {
+                continue;
+            }
+            let Some(&oi) = ids.get(oid) else { continue };
+            let b = &parts[oi];
+            if let Some((gap, state, safe)) = axial_pair(j, a, b, req) {
+                if gap < r.gap {
+                    r.gap = gap;
+                    r.state = state;
+                    r.pair = format!("{mid} vs {oid}");
+                }
+                if r.safe_until.is_some()
+                    && safe
+                        .is_none_or(|v| (v - start).abs() < (r.safe_until.unwrap() - start).abs())
+                {
+                    r.safe_until = safe;
+                    r.first_limit = Some(format!("{mid} vs {oid}"));
+                }
+            } else {
+                fallback.push(b);
+            }
+        }
+        if fallback.is_empty() {
+            continue;
+        }
+        r.sampled = true;
+        let points = a.sample_corners();
+        let mut prior = None;
+        for s in 0..=steps.max(1) {
+            let state = start + (end - start) * (s as f64 / steps.max(1) as f64);
+            let xf = j.transform_at(state);
+            let bounds = a.transformed_aabb(xf);
+            for b in &fallback {
+                let lower = bounds.signed_distance(&b.aabb);
+                let gap = if lower < 0.5 {
+                    lower.max(
+                        points
+                            .iter()
+                            .map(|p| b.sdf(xf.transform_point3(*p)))
+                            .fold(f64::INFINITY, f64::min),
+                    )
+                } else {
+                    lower
+                };
+                if gap < r.gap {
+                    r.gap = gap;
+                    r.state = state;
+                    r.pair = format!("{mid} vs {}", b.id);
+                }
+                if gap < req
+                    && r.safe_until.is_some_and(|last| {
+                        prior.is_none_or(|p: f64| (p - start).abs() < (last - start).abs())
+                    })
+                {
+                    r.safe_until = prior;
+                    r.first_limit = Some(format!("{mid} vs {}", b.id));
+                }
+            }
+            prior = Some(state);
+        }
+    }
+    r
+}
+
 pub fn evaluate_joint_sweep(
     joint: &SolvedJoint,
     obs_ids: &[String],
@@ -1420,51 +1743,8 @@ pub fn evaluate_joint_sweep(
     part_map: &BTreeMap<String, usize>,
     steps: usize,
 ) -> (f64, f64, String) {
-    let mut worst_dist = f64::INFINITY;
-    let mut worst_val = joint.range[0];
-    let mut worst_pair = "none".to_string();
-
-    for s in 0..=steps {
-        let frac = s as f64 / steps as f64;
-        let val = joint.range[0] + (joint.range[1] - joint.range[0]) * frac;
-        let xf = joint.transform_at(val);
-        for mid in &joint.part_ids {
-            let Some(&mi) = part_map.get(mid) else {
-                continue;
-            };
-            let mp = &parts[mi];
-            let m_aabb = mp.transformed_aabb(xf);
-            let m_pts: Vec<DVec3> = mp
-                .sample_corners()
-                .into_iter()
-                .map(|p| xf.transform_point3(p))
-                .collect();
-            for oid in obs_ids {
-                if joint.part_ids.contains(oid) {
-                    continue;
-                }
-                let Some(&oi) = part_map.get(oid) else {
-                    continue;
-                };
-                let op = &parts[oi];
-                let d_aabb = m_aabb.signed_distance(&op.aabb);
-                let mut d = d_aabb;
-                if d_aabb < 0.5 {
-                    let mut min_sd = f64::INFINITY;
-                    for &pt in &m_pts {
-                        min_sd = min_sd.min(op.sdf(pt));
-                    }
-                    d = d_aabb.max(min_sd);
-                }
-                if d < worst_dist {
-                    worst_dist = d;
-                    worst_val = val;
-                    worst_pair = format!("{mid} vs {oid}");
-                }
-            }
-        }
-    }
-    (worst_dist, worst_val, worst_pair)
+    let r = analyze_sweep(joint, obs_ids, parts, part_map, steps, joint.min_clearance);
+    (r.gap, r.state, r.pair)
 }
 
 fn assembly_com(parts: &[SolvedPart], joint: Option<&SolvedJoint>, val: f64) -> DVec3 {
@@ -1835,35 +2115,69 @@ pub fn run_query(solved: &SolvedBlueprint, req: &QueryRequest) -> QueryResponse 
                     .collect()
             };
             let n_steps = steps.unwrap_or(90).max(10);
-            let (worst_dist, worst_val, worst_pair) =
-                evaluate_joint_sweep(&j, &obs_ids, &solved.parts, &part_map, n_steps);
-
-            // Also find max safe angle starting from range[0]
-            let mut max_safe_val = j.range[0];
-            for s in 0..=n_steps {
-                let val = j.range[0] + (j.range[1] - j.range[0]) * (s as f64 / n_steps as f64);
-                let mut probe = j.clone();
-                probe.range = [val, val];
-                let (d, _, _) = evaluate_joint_sweep(&probe, &obs_ids, &solved.parts, &part_map, 1);
-                if d >= j.min_clearance - 1e-6 {
-                    max_safe_val = val;
-                } else {
-                    break;
+            let mut analysis = analyze_sweep(
+                &j,
+                &obs_ids,
+                &solved.parts,
+                &part_map,
+                n_steps,
+                j.min_clearance,
+            );
+            let mut required = j.min_clearance;
+            // Independent margins can apply to different obstacle sets. Rank
+            // by signed margin and retain the earliest failure across all sets.
+            for rule in solved.sweep_requirements.iter().filter(|r| r.joint == j.id) {
+                if rule.min_gap == j.min_clearance && rule.obstacles == obs_ids {
+                    continue;
+                }
+                let other = analyze_sweep(
+                    &j,
+                    &rule.obstacles,
+                    &solved.parts,
+                    &part_map,
+                    n_steps,
+                    rule.min_gap,
+                );
+                if other.gap - rule.min_gap < analysis.gap - required {
+                    required = rule.min_gap;
+                    analysis.gap = other.gap;
+                    analysis.pair = other.pair;
+                    analysis.state = other.state;
+                }
+                analysis.sampled |= other.sampled;
+                if analysis.safe_until.is_some_and(|old| {
+                    other
+                        .safe_until
+                        .is_none_or(|v| (v - j.range[0]).abs() < (old - j.range[0]).abs())
+                }) {
+                    analysis.safe_until = other.safe_until;
+                    analysis.first_limit = other.first_limit;
                 }
             }
-
+            let (worst_dist, worst_val, worst_pair) = (analysis.gap, analysis.state, analysis.pair);
+            let complete = !analysis.sampled
+                && j.parent_joint.is_none()
+                && j.driven_by.is_none()
+                && !solved
+                    .joints
+                    .iter()
+                    .any(|child| child.parent_joint.as_ref() == Some(&j.id));
             QueryResponse {
-                ok: worst_dist >= j.min_clearance - 1e-6,
+                ok: worst_dist >= required - 1e-6,
                 query: "joint_sweep".to_string(),
                 data: serde_json::json!({
                     "joint_id": j.id,
                     "pivot": j.pivot,
                     "range": j.range,
-                    "min_clearance_required": j.min_clearance,
+                    "min_clearance_required": required,
+                    "margin": worst_dist-required,
                     "min_clearance_actual": round3(worst_dist),
                     "worst_state": round3(worst_val),
                     "worst_pair": worst_pair,
-                    "max_safe_state": round3(max_safe_val),
+                    "max_safe_state": analysis.safe_until,
+                    "first_limiting_pair": analysis.first_limit,
+                    "coverage": if complete { "continuous_axis_boxes" } else { "sampled_or_coupled" },
+                    "continuous": complete,
                 }),
             }
         }

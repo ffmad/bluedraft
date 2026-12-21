@@ -9,7 +9,10 @@ mod foreground;
 mod mask_review;
 pub(crate) mod metal;
 pub mod object;
-pub use object::reconstruct_object_video;
+pub use object::{
+    reconstruct_object_video, reconstruct_object_video_with_options, video_first_frame,
+    ObjectVideoOptions, SubjectCheck, SubjectCheckMetrics,
+};
 pub mod orbit_surface;
 mod turntable;
 pub mod dense;

@@ -7,7 +7,7 @@ use std::{fs::File, io::BufReader, path::Path};
 
 const WEBP: &str = "EXT_texture_webp";
 
-fn resolve_sources(mut root: gltf::json::Root) -> Result<Document> {
+pub(crate) fn resolve_sources(mut root: gltf::json::Root) -> Result<Document> {
     let mut has_webp = false;
     for texture in &mut root.textures {
         let Some(extension) = texture
